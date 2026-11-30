@@ -2,6 +2,7 @@ import { query } from "@anthropic-ai/claude-agent-sdk";
 import type { ThreadChannel } from "discord.js";
 import { config } from "./config.js";
 import { makeCanUseTool } from "./permissions.js";
+import { fromResultMessage } from "./result.js";
 import type { Workspace } from "./workspace.js";
 
 export type RunResult = { ok: boolean; text: string; sessionId?: string; costUsd?: number; structured?: unknown };
@@ -67,12 +68,12 @@ export async function runClaude(opts: {
       } else if (m.type === "result") {
         result.sessionId = m.session_id;
         result.costUsd = m.total_cost_usd;
-        result.ok = m.subtype === "success";
-        result.text = m.subtype === "success" ? m.result : `작업이 정상 종료되지 않았습니다 (${m.subtype})`;
-        if (m.subtype === "success") result.structured = m.structured_output;
+        Object.assign(result, fromResultMessage(m));
       }
     }
   } catch (err) {
+    // 결과 메시지를 받은 뒤에도 프로세스 종료 오류로 예외가 날 수 있으므로 실패로 확정한다
+    result.ok = false;
     result.text = abort.signal.aborted
       ? "작업이 중단되었습니다 (타임아웃 또는 !stop)"
       : `오류: ${(err as Error).message}`;

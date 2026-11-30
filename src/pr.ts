@@ -64,8 +64,9 @@ async function describeChanges(ws: Worktree, sessionId: string | undefined): Pro
 
     for await (const m of q) {
       if (m.type === "result") {
-        if (m.subtype === "success" && m.structured_output) return m.structured_output as Description;
-        throw new Error(`커밋 메시지 작성 실패 (${m.subtype})`);
+        if (m.subtype === "success" && !m.is_error && m.structured_output) return m.structured_output as Description;
+        // API 오류로 끝난 턴(is_error)은 subtype이 success라 원인을 result 텍스트로 보여준다
+        throw new Error(`커밋 메시지 작성 실패 (${m.subtype === "success" && m.is_error ? m.result : m.subtype})`);
       }
     }
     throw new Error("커밋 메시지 작성 실패 (결과 없음)");
