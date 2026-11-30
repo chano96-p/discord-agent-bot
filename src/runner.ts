@@ -4,7 +4,7 @@ import { config } from "./config.js";
 import { makeCanUseTool } from "./permissions.js";
 import type { Workspace } from "./workspace.js";
 
-export type RunResult = { ok: boolean; text: string; sessionId?: string; costUsd?: number };
+export type RunResult = { ok: boolean; text: string; sessionId?: string; costUsd?: number; structured?: unknown };
 
 const JOB_HINT =
   "You are running as a Discord-driven agent. Save any files you produce under ./outputs/ so they can be attached to the reply. Reply in Korean.";
@@ -19,6 +19,7 @@ export async function runClaude(opts: {
   abort: AbortController;
   tools?: string[]; // 생략하면 Claude Code 기본 도구 전체
   hint?: string; // 생략하면 작업 공간 종류별 기본 지침
+  outputSchema?: Record<string, unknown>; // 있으면 결과를 이 JSON 스키마로 받아 structured에 담는다
 }): Promise<RunResult> {
   const { prompt, workspace, resume, thread, abort, tools } = opts;
   const status = await thread.send("⏳ 작업 시작");
@@ -47,6 +48,7 @@ export async function runClaude(opts: {
         permissionMode: "auto",
         canUseTool: makeCanUseTool(thread),
         abortController: abort,
+        outputFormat: opts.outputSchema && { type: "json_schema", schema: opts.outputSchema },
         systemPrompt: {
           type: "preset",
           preset: "claude_code",
@@ -67,6 +69,7 @@ export async function runClaude(opts: {
         result.costUsd = m.total_cost_usd;
         result.ok = m.subtype === "success";
         result.text = m.subtype === "success" ? m.result : `작업이 정상 종료되지 않았습니다 (${m.subtype})`;
+        if (m.subtype === "success") result.structured = m.structured_output;
       }
     }
   } catch (err) {

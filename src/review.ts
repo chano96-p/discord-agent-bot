@@ -17,7 +17,29 @@ export const REVIEW_HINT = [
   "Read surrounding code when the diff alone is not enough to judge. Do not report style nits that a linter would catch.",
   "Reply in Korean Markdown, conclusion first: one line verdict, then findings grouped by severity (HIGH / MEDIUM / LOW),",
   "each with `file:line`, the problem, and a concrete fix. If there is nothing worth fixing, say so briefly.",
+  "Put that Markdown in the `review` field, and in `high`/`medium`/`low` the number of findings still open at each severity",
+  "(in a re-review: unresolved or partially resolved previous findings plus new findings; resolved ones are not counted).",
 ].join(" ");
+
+// 자동 리뷰 루프가 멈출지 판단하려면 개수를 코드가 읽어야 하므로, 리뷰를 구조화된 출력으로 받는다
+export type ReviewVerdict = { review: string; high: number; medium: number; low: number };
+
+const count = { type: "integer", minimum: 0 };
+export const REVIEW_SCHEMA = {
+  type: "object",
+  properties: { review: { type: "string", minLength: 1 }, high: count, medium: count, low: count },
+  required: ["review", "high", "medium", "low"],
+  additionalProperties: false,
+};
+
+export function parseVerdict(v: unknown): ReviewVerdict | undefined {
+  if (typeof v !== "object" || v === null) return undefined;
+  const { review, high, medium, low } = v as Record<string, unknown>;
+  if (typeof review !== "string" || !review) return undefined;
+  const counts = [high, medium, low];
+  if (!counts.every((n) => Number.isInteger(n) && (n as number) >= 0)) return undefined;
+  return { review, high: high as number, medium: medium as number, low: low as number };
+}
 
 // 커밋 여부와 상관없이 base에서 갈라진 뒤의 모든 변경(작업 트리 포함)을 리뷰한다.
 // base는 다른 스레드의 fetch로 앞서갈 수 있으므로 merge-base와 비교한다.
@@ -54,6 +76,7 @@ export async function buildReReviewPrompt(
     "1) 이전 지적마다 해결 / 미해결 / 부분 해결을 판정하고, 2) 아래 diff에서 새로 생긴 문제만 찾아줘.",
     "바뀌지 않은 코드는 이미 리뷰했으니 다시 지적하지 마. 판정에 필요하면 파일을 직접 읽어도 돼.",
     "답변 형식: 한 줄 결론 → [이전 지적] 항목별 판정 → [새 지적] 심각도별.",
+    "high/medium/low 개수는 아직 남은 지적만 센다: 미해결·부분 해결인 이전 지적 + 새 지적 (해결된 지적은 제외).",
     `\n[이전 리뷰]\n${prev.text}`,
     `\n[직전 리뷰 이후 변경 파일]\n${stat}`,
     `\n[diff]${truncated ? " (길어서 잘림, 나머지는 파일을 직접 읽어서 리뷰)" : ""} (lockfile 생략)\n${diff.slice(0, DIFF_LIMIT)}`,

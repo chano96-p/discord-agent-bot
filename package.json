@@ -8,6 +8,7 @@
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
+    "test": "tsx --test 'src/**/*.test.ts'",
     "bot:start": "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.agent-bot.plist",
     "bot:stop": "launchctl bootout gui/$(id -u)/com.agent-bot",
     "bot:restart": "launchctl kickstart -k gui/$(id -u)/com.agent-bot"

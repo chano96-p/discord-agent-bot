@@ -13,7 +13,15 @@ import { config } from "./config.js";
 import { cleanupThread, openPullRequest, type CleanupTarget } from "./pr.js";
 import { JobQueue } from "./queue.js";
 import { snapshotTree } from "./git.js";
-import { buildReReviewPrompt, buildReviewPrompt, REVIEW_HINT, REVIEW_TOOLS, withReview } from "./review.js";
+import {
+  buildReReviewPrompt,
+  buildReviewPrompt,
+  parseVerdict,
+  REVIEW_HINT,
+  REVIEW_SCHEMA,
+  REVIEW_TOOLS,
+  withReview,
+} from "./review.js";
 import { sendFiles, sendText } from "./reply.js";
 import { runClaude } from "./runner.js";
 import { sessions, type ThreadState } from "./sessions.js";
@@ -229,10 +237,26 @@ async function runReview(thread: ThreadChannel, full: boolean) {
   const abort = new AbortController();
   running.set(thread.id, abort);
   try {
-    const result = await runClaude({ prompt, workspace: ws, thread, abort, tools: REVIEW_TOOLS, hint: REVIEW_HINT });
-    await sendText(thread, result.text);
-    if (!result.ok) return;
-    sessions.set(thread.id, { ...sessions.get(thread.id)!, pendingReview: result.text, lastReview: { text: result.text, tree } });
+    const result = await runClaude({
+      prompt,
+      workspace: ws,
+      thread,
+      abort,
+      tools: REVIEW_TOOLS,
+      hint: REVIEW_HINT,
+      outputSchema: REVIEW_SCHEMA,
+    });
+    if (!result.ok) {
+      await sendText(thread, result.text);
+      return;
+    }
+    const verdict = parseVerdict(result.structured);
+    if (!verdict) {
+      await sendText(thread, `리뷰 결과를 읽지 못했어요.\n${result.text}`);
+      return;
+    }
+    await sendText(thread, verdict.review);
+    sessions.set(thread.id, { ...sessions.get(thread.id)!, pendingReview: verdict.review, lastReview: { text: verdict.review, tree } });
     await thread.send({
       content: "💬 버튼을 누르거나, 고칠 내용을 직접 보내면 위 리뷰를 참고해 작업해요. (예: `HIGH만 고쳐줘`)",
       components: [nextButtons(["fix", "pr"])],
