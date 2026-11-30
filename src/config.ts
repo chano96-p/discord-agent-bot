@@ -13,7 +13,8 @@ function required(name: string): string {
 }
 
 // ghUser: push·PR을 활성 gh 계정 대신 이 계정으로 한다 (gh auth login으로 등록된 계정이어야 함)
-export type Project = { repo: string; base: string; install?: string; ghUser?: string };
+// reviewRounds: 자동 리뷰 루프의 최대 바퀴 수 (1 이상 정수가 아니면 기본값 3)
+export type Project = { repo: string; base: string; install?: string; ghUser?: string; reviewRounds?: number };
 
 function loadProjects(): Record<string, Project> {
   const file = path.resolve("projects.json");

@@ -10,6 +10,7 @@ import {
 } from "discord.js";
 import { FIX_PROMPT, NEXT_LABEL, NEXT_PREFIX, nextButtons, type NextAction } from "./actions.js";
 import { config } from "./config.js";
+import { decideRound, LOOP_FIX_PROMPT, loopSummary, parseManual, type LoopEnd } from "./loop.js";
 import { cleanupThread, openPullRequest, type CleanupTarget } from "./pr.js";
 import { JobQueue } from "./queue.js";
 import { snapshotTree } from "./git.js";
@@ -21,6 +22,7 @@ import {
   REVIEW_SCHEMA,
   REVIEW_TOOLS,
   withReview,
+  type ReviewVerdict,
 } from "./review.js";
 import { sendFiles, sendText } from "./reply.js";
 import { runClaude } from "./runner.js";
@@ -40,6 +42,10 @@ const running = new Map<string, AbortController>(); // threadId → 실행 중�
 const inFlight = new Set<string>(); // 대기 + 실행 중인 스레드
 // 작업·정리 중에 삭제돼 정리를 미룬 스레드. 끝나는 쪽(enqueue·cleanup의 finally)에서 꺼내 정리한다
 const deletedWhileBusy = new Map<string, CleanupTarget>();
+// 자동 리뷰 루프는 단계 사이에 running이 비므로, !stop·삭제를 여기에 남겨 다음 단계 전에 멈춘다
+const stopRequested = new Set<string>();
+// 실행 중인 !pr. 커밋 메시지 작성은 중단 경로가 없으므로 !stop에 멈춘다고 답하지 않는다 (push는 승인 버튼에서 거부)
+const prRunning = new Set<string>();
 
 // ── 1. 봇 프로세스: 누가, 어디서 보낸 메시지인지 거른다 ─────────────
 function isAllowed(msg: Message): boolean {
@@ -62,7 +68,8 @@ client.on(Events.MessageCreate, async (msg) => {
 
 // 채널에 새 메시지 → 스레드를 열고 새 작업으로 등록
 async function onNewRequest(msg: Message) {
-  const { tag, unknownTag, prompt } = parseTag(msg.content);
+  const { manual, text } = parseManual(msg.content.trim());
+  const { tag, unknownTag, prompt } = parseTag(text);
   if (unknownTag) {
     const known = Object.keys(config.projects).map((t) => `\`@${t}\``).join(", ") || "없음";
     await msg.reply(`등록되지 않은 태그예요: \`@${unknownTag}\`\n등록된 태그: ${known}\n태그 없이 맡기려면 \`@\` 없이 보내주세요.`);
@@ -70,7 +77,7 @@ async function onNewRequest(msg: Message) {
   }
   if (!prompt) return;
   const thread = await msg.startThread({ name: prompt.slice(0, 80) });
-  await enqueue(thread, () => runJob(thread, prompt, tag));
+  await enqueue(thread, () => runJob(thread, prompt, tag, manual));
 }
 
 // 스레드 안 메시지 → 같은 작업 공간·세션으로 이어서 작업
@@ -78,9 +85,14 @@ async function onThreadMessage(msg: Message, thread: ThreadChannel) {
   const text = msg.content.trim();
 
   if (text === "!stop") {
+    if (prRunning.has(thread.id)) {
+      await msg.reply("PR 작업은 멈출 수 없어요. push 승인 버튼에서 거부하면 올라가지 않아요.");
+      return;
+    }
     const ctrl = running.get(thread.id);
-    if (ctrl) {
-      ctrl.abort();
+    if (ctrl || inFlight.has(thread.id)) {
+      ctrl?.abort();
+      stopRequested.add(thread.id);
       await msg.react("🛑");
     } else {
       await msg.reply("실행 중인 작업이 없습니다.");
@@ -99,7 +111,9 @@ async function onThreadMessage(msg: Message, thread: ThreadChannel) {
     return;
   }
 
-  await enqueue(thread, () => runJob(thread, text));
+  const { manual, text: prompt } = parseManual(text);
+  if (!prompt) return;
+  await enqueue(thread, () => runJob(thread, prompt, undefined, manual));
 }
 
 // 명령 입력과 다음 행동 버튼이 같은 경로로 실행된다
@@ -115,7 +129,14 @@ async function runAction(thread: ThreadChannel, action: NextAction) {
   }
   if (action === "pr") {
     // 대기열에서 기다리는 동안 상태가 바뀔 수 있으므로 실행 시점에 읽는다
-    return enqueue(thread, () => openPullRequest(thread, sessions.get(thread.id)!));
+    return enqueue(thread, async () => {
+      prRunning.add(thread.id);
+      try {
+        await openPullRequest(thread, sessions.get(thread.id)!);
+      } finally {
+        prRunning.delete(thread.id);
+      }
+    });
   }
 }
 
@@ -156,23 +177,51 @@ async function enqueue(thread: ThreadChannel, task: () => Promise<void>) {
     return;
   }
   inFlight.add(thread.id);
+  stopRequested.delete(thread.id);
   if (queue.isFull) await thread.send(`⏸️ 대기 중 (대기열 ${queue.pending + 1}번째)`);
 
   queue
-    .run(task)
+    .run(async () => {
+      // 대기 중에 !stop·삭제된 작업은 시작하지 않는다
+      if (await stopIfRequested(thread, "🛑 대기 중이던 작업을 취소했어요.")) return;
+      await task();
+    })
     .catch(async (err) => {
       console.error(err);
       await thread.send(`오류: ${(err as Error).message}`).catch(() => {});
     })
     .finally(() => {
       inFlight.delete(thread.id);
+      stopRequested.delete(thread.id);
       // 작업 중에 보관·삭제된 스레드는 그 이벤트 때 건너뛰었으므로 지금 정리한다
       if (!runDeferredDelete(thread.id) && thread.archived) void cleanup({ kind: "archived", thread });
     });
 }
 
 // ── 3~5. 작업 공간 준비 → Claude 실행 → 세션 저장 → 결과 회신 ─────────
-async function runJob(thread: ThreadChannel, prompt: string, tag?: string) {
+// worktree 작업은 끝나고 변경이 남아 있으면 자동 리뷰 루프를 돈다. !manual이면 지금처럼 버튼만 띄운다
+async function runJob(thread: ThreadChannel, prompt: string, tag?: string, manual = false) {
+  const prevWs = sessions.get(thread.id)?.workspace;
+  const prevTree = prevWs?.kind === "worktree" ? await snapshotTree(prevWs.cwd) : undefined;
+
+  const { ok, changed } = await workOnce(thread, prompt, tag);
+  if (!ok || !changed) return;
+  if (manual) {
+    await thread.send({ content: "`!manual`이라 자동 리뷰를 건너뛰었어요.", components: [nextButtons(["review", "pr"])] });
+    return;
+  }
+  // 질문처럼 이번 요청이 코드를 바꾸지 않았으면, 남아 있던 변경은 이미 리뷰했으므로 루프를 돌지 않는다
+  if (prevTree && prevWs?.kind === "worktree" && (await snapshotTree(prevWs.cwd)) === prevTree) return;
+  await reviewLoop(thread);
+}
+
+// 작업 한 번: 작업 공간 준비 → Claude 실행 → 세션 저장 → 결과 회신. changed는 worktree에 커밋 안 된 변경이 있는지
+async function workOnce(
+  thread: ThreadChannel,
+  prompt: string,
+  tag?: string,
+  inLoop = false,
+): Promise<{ ok: boolean; changed: boolean }> {
   let state: ThreadState | undefined = sessions.get(thread.id);
 
   if (!state) {
@@ -181,13 +230,17 @@ async function runJob(thread: ThreadChannel, prompt: string, tag?: string) {
     sessions.set(thread.id, state);
   }
 
+  // 작업 공간을 준비하는 동안 들어온 !stop
+  if (await stopIfRequested(thread, "🛑 작업을 시작하기 전에 멈췄어요.")) return { ok: false, changed: false };
+
   const { workspace } = state;
   const before = await listOutputs(workspace);
   const abort = new AbortController();
   running.set(thread.id, abort);
 
   const fullPrompt = state.pendingReview ? withReview(prompt, state.pendingReview) : prompt;
-  if (state.pendingReview) await thread.send("📎 직전 `!review` 결과를 함께 전달했어요.");
+  // 루프에서는 매 바퀴 리뷰를 넘기므로 안내를 생략한다
+  if (state.pendingReview && !inLoop) await thread.send("📎 직전 `!review` 결과를 함께 전달했어요.");
 
   try {
     const result = await runClaude({ prompt: fullPrompt, workspace, resume: state.sessionId, thread, abort });
@@ -200,15 +253,11 @@ async function runJob(thread: ThreadChannel, prompt: string, tag?: string) {
     const after = await listOutputs(workspace);
     await sendFiles(thread, after.filter((f) => !before.includes(f)));
 
-    if (workspace.kind === "worktree") {
-      const stat = await diffStat(workspace);
-      if (stat) {
-        await thread.send({
-          content: `변경된 파일 (브랜치 \`${workspace.branch}\`)\n\`\`\`\n${stat.slice(0, 1500)}\n\`\`\``,
-          components: [nextButtons(["review", "pr"])],
-        });
-      }
+    const stat = await diffStat(workspace);
+    if (stat && workspace.kind === "worktree") {
+      await thread.send(`변경된 파일 (브랜치 \`${workspace.branch}\`)\n\`\`\`\n${stat.slice(0, 1500)}\n\`\`\``);
     }
+    return { ok: result.ok, changed: !!stat };
   } finally {
     running.delete(thread.id);
   }
@@ -218,6 +267,19 @@ async function runJob(thread: ThreadChannel, prompt: string, tag?: string) {
 // 작업 대화를 이어받지 않아야 작업자의 판단에 끌려가지 않는다. 두 번째부터는 직전 리뷰 이후 바뀐 부분만 보고,
 // !review all이면 처음처럼 브랜치 전체를 리뷰한 뒤 그 결과를 다음 재리뷰의 기준으로 삼는다.
 async function runReview(thread: ThreadChannel, full: boolean) {
+  const r = await reviewOnce(thread, full);
+  if (!r || "skipped" in r) return;
+  await thread.send({
+    content: "💬 버튼을 누르거나, 고칠 내용을 직접 보내면 위 리뷰를 참고해 작업해요. (예: `HIGH만 고쳐줘`)",
+    components: [nextButtons(["fix", "pr"])],
+  });
+}
+
+// 리뷰 한 번. 실패·중단·결과 해석 실패면 undefined (안내는 안에서 보낸다)
+async function reviewOnce(
+  thread: ThreadChannel,
+  full: boolean,
+): Promise<{ verdict: ReviewVerdict } | { skipped: "no-change" | "no-diff" } | undefined> {
   const state = sessions.get(thread.id);
   const ws = state?.workspace;
   if (ws?.kind !== "worktree") {
@@ -230,9 +292,10 @@ async function runReview(thread: ThreadChannel, full: boolean) {
   const prompt = prev ? await buildReReviewPrompt(ws, prev, tree) : await buildReviewPrompt(ws);
   if (!prompt) {
     await thread.send(prev ? "직전 리뷰 이후 바뀐 부분이 없어요." : "리뷰할 변경이 없어요.");
-    return;
+    return { skipped: prev ? "no-change" : "no-diff" };
   }
   if (prev) await thread.send("🔁 직전 리뷰 이후 바뀐 부분만 재리뷰해요.");
+  if (await stopIfRequested(thread, "🛑 리뷰를 시작하기 전에 멈췄어요.")) return;
 
   const abort = new AbortController();
   running.set(thread.id, abort);
@@ -256,14 +319,76 @@ async function runReview(thread: ThreadChannel, full: boolean) {
       return;
     }
     await sendText(thread, verdict.review);
-    sessions.set(thread.id, { ...sessions.get(thread.id)!, pendingReview: verdict.review, lastReview: { text: verdict.review, tree } });
-    await thread.send({
-      content: "💬 버튼을 누르거나, 고칠 내용을 직접 보내면 위 리뷰를 참고해 작업해요. (예: `HIGH만 고쳐줘`)",
-      components: [nextButtons(["fix", "pr"])],
-    });
+    const { review: text, high, medium, low } = verdict;
+    sessions.set(thread.id, { ...sessions.get(thread.id)!, pendingReview: text, lastReview: { text, tree, high, medium, low } });
+    return { verdict };
   } finally {
     running.delete(thread.id);
   }
+}
+
+// 자동 리뷰 루프: 리뷰 → HIGH·MEDIUM이 남았으면 작업 세션이 수정 → 재리뷰를 최대 maxRounds바퀴.
+// 매 단계 전에 stopRequested를 확인한다. 단계 실행 중의 !stop·삭제는 abort로 그 단계가 실패해 끝난다.
+async function reviewLoop(thread: ThreadChannel) {
+  const id = thread.id;
+  const ws = sessions.get(id)!.workspace;
+  if (ws.kind !== "worktree") return;
+  const n = config.projects[ws.tag]?.reviewRounds;
+  const maxRounds = Number.isInteger(n) && n! >= 1 ? n! : 3;
+
+  for (let round = 1; ; round++) {
+    if (await loopStopped(thread)) return;
+    const r = await reviewOnce(thread, false);
+    if (!r) return loopFailed(thread);
+    if ("skipped" in r) {
+      if (r.skipped === "no-change") await offerAfterSkip(thread);
+      return;
+    }
+
+    const { verdict } = r;
+    const decision = decideRound(verdict, round, maxRounds);
+    if (decision !== "fix") return finishLoop(thread, { kind: decision, rounds: round, verdict });
+
+    if (await loopStopped(thread)) return;
+    await thread.send(`🔁 ${round}/${maxRounds}바퀴: HIGH ${verdict.high} · MEDIUM ${verdict.medium} → 수정 중`);
+    const before = await snapshotTree(ws.cwd);
+    const w = await workOnce(thread, LOOP_FIX_PROMPT, undefined, true);
+    if (!w.ok) return loopFailed(thread);
+    // 모든 지적에 동의하지 않아 아무것도 바꾸지 않았으면 더 돌려도 같은 리뷰가 나온다
+    if ((await snapshotTree(ws.cwd)) === before) return finishLoop(thread, { kind: "unchanged", rounds: round, verdict });
+  }
+}
+
+const loopStopped = (thread: ThreadChannel) => stopIfRequested(thread, "🛑 자동 리뷰 루프를 멈췄어요.");
+
+// 단계가 실패로 끝난 경우. !stop·삭제로 중단됐으면 멈춤 안내, 그 밖의 실패(타임아웃·결과 해석 실패 등)면 PR로는 이어갈 수 있게 버튼을 남긴다
+async function loopFailed(thread: ThreadChannel) {
+  if (await loopStopped(thread)) return;
+  await thread.send({ content: "⚠️ 자동 리뷰 루프를 마치지 못했어요.", components: [nextButtons(["pr"])] });
+}
+
+// !stop·삭제가 들어와 있으면 true. 삭제된 스레드에는 보낼 수 없으므로 안내는 남은 스레드에만 보낸다
+async function stopIfRequested(thread: ThreadChannel, message: string): Promise<boolean> {
+  if (!stopRequested.has(thread.id)) return false;
+  if (!deletedWhileBusy.has(thread.id)) await thread.send(message);
+  return true;
+}
+
+async function finishLoop(thread: ThreadChannel, end: LoopEnd) {
+  const left = end.verdict.high + end.verdict.medium > 0;
+  // 수정 단계가 성공하면 pendingReview가 비워지므로, 고치기 버튼이 쓸 리뷰를 다시 넣는다
+  sessions.set(thread.id, { ...sessions.get(thread.id)!, pendingReview: left ? end.verdict.review : undefined });
+  await thread.send({ content: loopSummary(end), components: [nextButtons(left ? ["fix", "pr"] : ["pr"])] });
+}
+
+// 이어 보낸 요청이 직전 리뷰 이후 아무것도 바꾸지 않은 경우: 직전 리뷰 기준으로 버튼만 띄운다
+async function offerAfterSkip(thread: ThreadChannel) {
+  const state = sessions.get(thread.id)!;
+  const last = state.lastReview!;
+  // 개수가 없는 예전 기록은 남은 지적이 있다고 본다
+  const left = last.high === undefined || (last.high ?? 0) + (last.medium ?? 0) > 0;
+  sessions.set(thread.id, { ...state, pendingReview: left ? last.text : undefined });
+  await thread.send({ content: "직전 리뷰 결과 기준이에요.", components: [nextButtons(left ? ["fix", "pr"] : ["pr"])] });
 }
 
 // ── 6. 스레드 보관(닫기·자동 보관)·삭제 → 작업 공간 정리 ─────────────────
@@ -293,7 +418,10 @@ async function onThreadDelete(d: GatewayThreadDeleteDispatchData) {
 
   // 결과를 보낼 스레드가 없으므로 실행 중인 작업은 멈추고, 끝난 쪽에서 정리한다
   running.get(d.id)?.abort();
-  if (inFlight.has(d.id)) deletedWhileBusy.set(d.id, target);
+  if (inFlight.has(d.id)) {
+    deletedWhileBusy.set(d.id, target);
+    stopRequested.add(d.id);
+  }
   else await cleanup(target);
 }
 
