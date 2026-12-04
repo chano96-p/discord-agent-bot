@@ -10,7 +10,8 @@ export type ThreadState = {
   prUrl?: string;
   // 마지막으로 push한 커밋. squash 머지 후 원격 브랜치가 지워져도 "push 안 된 커밋"을 정확히 세기 위해 기록한다
   pushedHead?: string;
-  pendingReview?: string; // !review 결과. 다음 작업 요청에 붙여 넘기고 비운다
+  pendingReview?: string; // !review·!e2e 결과. 다음 작업 요청에 붙여 넘기고 비운다
+  pendingFrom?: "review" | "e2e"; // pendingReview의 출처. 이 필드가 생기기 전 기록은 review
   // 직전 리뷰 결과와 그 시점의 작업 트리(tree 객체). 다음 !review는 이후 바뀐 부분만 재리뷰한다.
   // 개수는 자동 리뷰 루프가 생기기 전 기록에는 없다
   lastReview?: { text: string; tree: string; high?: number; medium?: number; low?: number };

@@ -6,7 +6,7 @@ type Worktree = Extract<Workspace, { kind: "worktree" }>;
 const DIFF_LIMIT = 30_000;
 
 // lockfile은 diff가 커서 예산을 먼저 차지해 코드 diff가 잘리므로 본문에서 뺀다 (변경 파일 목록에는 남는다)
-const SKIP_LOCKFILES = ["--", ".", ":(exclude)*.lock", ":(exclude)*-lock.json", ":(exclude)*-lock.yaml"];
+export const SKIP_LOCKFILES = ["--", ".", ":(exclude)*.lock", ":(exclude)*-lock.json", ":(exclude)*-lock.yaml"];
 
 // 리뷰어는 코드를 고치지 않는다. 읽기 도구만 주고, 지적은 다음 작업 요청에 넘겨 원래 세션이 고친다.
 export const REVIEW_TOOLS = ["Read", "Grep", "Glob"];
@@ -83,7 +83,7 @@ export async function buildReReviewPrompt(
   ].join("\n");
 }
 
-// 리뷰 결과를 다음 작업 요청 앞에 붙여, 원래 작업 세션이 지적 사항을 보고 고칠 수 있게 한다
-export function withReview(prompt: string, review: string): string {
-  return `[직전 !review 결과]\n${review}\n\n[요청]\n${prompt}`;
+// 리뷰·E2E 결과를 다음 작업 요청 앞에 붙여, 원래 작업 세션이 지적 사항을 보고 고칠 수 있게 한다
+export function withReview(prompt: string, review: string, from: "review" | "e2e" = "review"): string {
+  return `[직전 !${from} 결과]\n${review}\n\n[요청]\n${prompt}`;
 }

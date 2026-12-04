@@ -14,7 +14,15 @@ function required(name: string): string {
 
 // ghUser: push·PR을 활성 gh 계정 대신 이 계정으로 한다 (gh auth login으로 등록된 계정이어야 함)
 // reviewRounds: 자동 리뷰 루프의 최대 바퀴 수 (1 이상 정수가 아니면 기본값 3)
-export type Project = { repo: string; base: string; install?: string; ghUser?: string; reviewRounds?: number };
+// e2e: !e2e가 worktree에서 띄울 dev 서버 명령과 준비됐는지 확인할 주소
+export type Project = {
+  repo: string;
+  base: string;
+  install?: string;
+  ghUser?: string;
+  reviewRounds?: number;
+  e2e?: { start: string; url: string; readyTimeoutSec?: number };
+};
 
 function loadProjects(): Record<string, Project> {
   const file = path.resolve("projects.json");

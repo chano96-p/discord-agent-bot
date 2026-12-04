@@ -8,12 +8,17 @@ import {
   type Message,
   type ThreadChannel,
 } from "discord.js";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { FIX_PROMPT, NEXT_LABEL, NEXT_PREFIX, nextButtons, type NextAction } from "./actions.js";
 import { config } from "./config.js";
+import { cleanupStale, DevServerError, originBusy, startDevServer, stopAll, withOriginLock } from "./devserver.js";
+import { buildE2EPrompt, E2E_DISALLOWED, E2E_HINT, E2E_SCHEMA, parseE2E, playwrightServer } from "./e2e.js";
 import { decideRound, LOOP_FIX_PROMPT, loopSummary, parseManual, type LoopEnd } from "./loop.js";
 import { cleanupThread, openPullRequest, type CleanupTarget } from "./pr.js";
 import { JobQueue } from "./queue.js";
-import { snapshotTree } from "./git.js";
+import { git, snapshotTree } from "./git.js";
 import {
   buildReReviewPrompt,
   buildReviewPrompt,
@@ -21,6 +26,7 @@ import {
   REVIEW_HINT,
   REVIEW_SCHEMA,
   REVIEW_TOOLS,
+  SKIP_LOCKFILES,
   withReview,
   type ReviewVerdict,
 } from "./review.js";
@@ -46,6 +52,8 @@ const deletedWhileBusy = new Map<string, CleanupTarget>();
 const stopRequested = new Set<string>();
 // 실행 중인 !pr. 커밋 메시지 작성은 중단 경로가 없으므로 !stop에 멈춘다고 답하지 않는다 (push는 승인 버튼에서 거부)
 const prRunning = new Set<string>();
+// 봇이 강제 종료돼 남은 dev 서버를 다음 기동 때 찾아 내리기 위한 기록
+const E2E_PID_FILE = path.join(config.root, "e2e-servers.json");
 
 // ── 1. 봇 프로세스: 누가, 어디서 보낸 메시지인지 거른다 ─────────────
 function isAllowed(msg: Message): boolean {
@@ -106,6 +114,13 @@ async function onThreadMessage(msg: Message, thread: ThreadChannel) {
   if (text === "!pr") return runAction(thread, "pr");
   if (text === "!review") return runAction(thread, "review");
 
+  const e2e = text.match(/^!e2e(?:\s+([\s\S]*))?$/);
+  if (e2e) {
+    const focus = e2e[1]?.trim() || undefined;
+    await enqueue(thread, () => runE2E(thread, focus));
+    return;
+  }
+
   if (text === "!review all") {
     await enqueue(thread, () => runReview(thread, true));
     return;
@@ -122,11 +137,12 @@ async function runAction(thread: ThreadChannel, action: NextAction) {
   if (action === "fix") {
     // 이전 리뷰 메시지의 버튼을 누른 경우: 리뷰 결과가 이미 다음 요청에 쓰였으면 고칠 기준이 없다
     if (!sessions.get(thread.id)?.pendingReview) {
-      await thread.send("넘길 리뷰 결과가 없어요. `!review`로 다시 리뷰하거나 고칠 내용을 직접 보내주세요.");
+      await thread.send("넘길 리뷰·E2E 결과가 없어요. `!review`·`!e2e`로 다시 확인하거나 고칠 내용을 직접 보내주세요.");
       return;
     }
     return enqueue(thread, () => runJob(thread, FIX_PROMPT));
   }
+  if (action === "e2e") return enqueue(thread, () => runE2E(thread));
   if (action === "pr") {
     // 대기열에서 기다리는 동안 상태가 바뀔 수 있으므로 실행 시점에 읽는다
     return enqueue(thread, async () => {
@@ -238,15 +254,17 @@ async function workOnce(
   const abort = new AbortController();
   running.set(thread.id, abort);
 
-  const fullPrompt = state.pendingReview ? withReview(prompt, state.pendingReview) : prompt;
+  const from = state.pendingFrom ?? "review";
+  const fullPrompt = state.pendingReview ? withReview(prompt, state.pendingReview, from) : prompt;
   // 루프에서는 매 바퀴 리뷰를 넘기므로 안내를 생략한다
-  if (state.pendingReview && !inLoop) await thread.send("📎 직전 `!review` 결과를 함께 전달했어요.");
+  if (state.pendingReview && !inLoop) await thread.send(`📎 직전 \`!${from}\` 결과를 함께 전달했어요.`);
 
   try {
     const result = await runClaude({ prompt: fullPrompt, workspace, resume: state.sessionId, thread, abort });
     // 중단·실패하면 리뷰 결과를 남겨 다음 요청에 다시 붙인다
     const pendingReview = result.ok ? undefined : state.pendingReview;
-    sessions.set(thread.id, { ...state, sessionId: result.sessionId ?? state.sessionId, pendingReview });
+    const pendingFrom = result.ok ? undefined : state.pendingFrom;
+    sessions.set(thread.id, { ...state, sessionId: result.sessionId ?? state.sessionId, pendingReview, pendingFrom });
 
     await sendText(thread, result.text);
 
@@ -271,7 +289,7 @@ async function runReview(thread: ThreadChannel, full: boolean) {
   if (!r || "skipped" in r) return;
   await thread.send({
     content: "💬 버튼을 누르거나, 고칠 내용을 직접 보내면 위 리뷰를 참고해 작업해요. (예: `HIGH만 고쳐줘`)",
-    components: [nextButtons(["fix", "pr"])],
+    components: [nextButtons(withE2E(thread, ["fix", "pr"]))],
   });
 }
 
@@ -320,7 +338,7 @@ async function reviewOnce(
     }
     await sendText(thread, verdict.review);
     const { review: text, high, medium, low } = verdict;
-    sessions.set(thread.id, { ...sessions.get(thread.id)!, pendingReview: text, lastReview: { text, tree, high, medium, low } });
+    sessions.set(thread.id, { ...sessions.get(thread.id)!, pendingReview: text, pendingFrom: "review", lastReview: { text, tree, high, medium, low } });
     return { verdict };
   } finally {
     running.delete(thread.id);
@@ -364,7 +382,7 @@ const loopStopped = (thread: ThreadChannel) => stopIfRequested(thread, "🛑 자
 // 단계가 실패로 끝난 경우. !stop·삭제로 중단됐으면 멈춤 안내, 그 밖의 실패(타임아웃·결과 해석 실패 등)면 PR로는 이어갈 수 있게 버튼을 남긴다
 async function loopFailed(thread: ThreadChannel) {
   if (await loopStopped(thread)) return;
-  await thread.send({ content: "⚠️ 자동 리뷰 루프를 마치지 못했어요.", components: [nextButtons(["pr"])] });
+  await thread.send({ content: "⚠️ 자동 리뷰 루프를 마치지 못했어요.", components: [nextButtons(withE2E(thread, ["pr"]))] });
 }
 
 // !stop·삭제가 들어와 있으면 true. 삭제된 스레드에는 보낼 수 없으므로 안내는 남은 스레드에만 보낸다
@@ -377,8 +395,8 @@ async function stopIfRequested(thread: ThreadChannel, message: string): Promise<
 async function finishLoop(thread: ThreadChannel, end: LoopEnd) {
   const left = end.verdict.high + end.verdict.medium > 0;
   // 수정 단계가 성공하면 pendingReview가 비워지므로, 고치기 버튼이 쓸 리뷰를 다시 넣는다
-  sessions.set(thread.id, { ...sessions.get(thread.id)!, pendingReview: left ? end.verdict.review : undefined });
-  await thread.send({ content: loopSummary(end), components: [nextButtons(left ? ["fix", "pr"] : ["pr"])] });
+  sessions.set(thread.id, { ...sessions.get(thread.id)!, pendingReview: left ? end.verdict.review : undefined, pendingFrom: "review" });
+  await thread.send({ content: loopSummary(end), components: [nextButtons(withE2E(thread, left ? ["fix", "pr"] : ["pr"]))] });
 }
 
 // 이어 보낸 요청이 직전 리뷰 이후 아무것도 바꾸지 않은 경우: 직전 리뷰 기준으로 버튼만 띄운다
@@ -387,8 +405,126 @@ async function offerAfterSkip(thread: ThreadChannel) {
   const last = state.lastReview!;
   // 개수가 없는 예전 기록은 남은 지적이 있다고 본다
   const left = last.high === undefined || (last.high ?? 0) + (last.medium ?? 0) > 0;
-  sessions.set(thread.id, { ...state, pendingReview: left ? last.text : undefined });
-  await thread.send({ content: "직전 리뷰 결과 기준이에요.", components: [nextButtons(left ? ["fix", "pr"] : ["pr"])] });
+  sessions.set(thread.id, { ...state, pendingReview: left ? last.text : undefined, pendingFrom: "review" });
+  await thread.send({ content: "직전 리뷰 결과 기준이에요.", components: [nextButtons(withE2E(thread, left ? ["fix", "pr"] : ["pr"]))] });
+}
+
+// 프로젝트에 e2e 설정이 있으면 PR 앞에 E2E 버튼을 넣는다
+function withE2E(thread: ThreadChannel, actions: NextAction[]): NextAction[] {
+  const ws = sessions.get(thread.id)?.workspace;
+  if (ws?.kind !== "worktree" || !config.projects[ws.tag]?.e2e) return actions;
+  const i = actions.indexOf("pr");
+  return [...actions.slice(0, i), "e2e", ...actions.slice(i)];
+}
+
+const E2E_EXAMPLE = `\`\`\`json
+"my-app": { "repo": "~/code/my-app", "base": "main",
+  "e2e": { "start": "pnpm dev --port 3000", "url": "http://localhost:3000" } }
+\`\`\``;
+
+// !e2e: worktree에서 dev 서버를 띄우고, Playwright MCP만 가진 새 세션이 브라우저로 변경을 확인한다.
+// 세션은 빈 임시 디렉터리에서 열려 파일을 읽거나 고칠 수 없고, 스크린샷도 그 디렉터리에 남는다.
+async function runE2E(thread: ThreadChannel, focus?: string) {
+  const ws = sessions.get(thread.id)?.workspace;
+  if (ws?.kind !== "worktree") {
+    await thread.send("`!e2e`는 `@태그`로 시작한 레포 작업 스레드에서만 쓸 수 있어요.");
+    return;
+  }
+  const e2e = config.projects[ws.tag]?.e2e;
+  if (!e2e) {
+    await thread.send(`\`@${ws.tag}\`에 E2E 설정이 없어요. \`projects.json\`에 \`e2e\`를 추가해 주세요.\n${E2E_EXAMPLE}`);
+    return;
+  }
+
+  // 숫자가 아니면 시간 제한이 사라져, 응답 없는 서버가 포트 잠금과 큐 자리를 계속 쥐게 된다
+  const readySec = Number.isFinite(e2e.readyTimeoutSec) && e2e.readyTimeoutSec! > 0 ? e2e.readyTimeoutSec! : 60;
+
+  if (originBusy(e2e.url)) await thread.send("⏸️ 같은 포트의 E2E가 끝나길 기다려요.");
+  await withOriginLock(e2e.url, async () => {
+    if (await stopIfRequested(thread, "🛑 E2E를 시작하기 전에 멈췄어요.")) return;
+    const abort = new AbortController();
+    running.set(thread.id, abort);
+    try {
+      await thread.send(`🚀 dev 서버 띄우는 중: \`${e2e.start}\``);
+      const server = await startDevServer({
+        cwd: ws.cwd,
+        command: e2e.start,
+        url: e2e.url,
+        readyTimeoutMs: readySec * 1000,
+        signal: abort.signal,
+        pidFile: E2E_PID_FILE,
+      }).catch(async (err) => {
+        if (!(err instanceof DevServerError)) throw err;
+        await reportServerError(thread, err, e2e.url);
+      });
+      if (!server) return;
+
+      let tmp: string | undefined;
+      try {
+        tmp = await mkdtemp(path.join(os.tmpdir(), "agent-e2e-"));
+        const stat = await git(ws.cwd, "diff", "--merge-base", "--stat", ws.base);
+        const diff = await git(ws.cwd, "diff", "--merge-base", ws.base, ...SKIP_LOCKFILES);
+        const untracked = await git(ws.cwd, "ls-files", "--others", "--exclude-standard");
+        // 서버가 뜬 뒤 diff를 모으는 사이에 들어온 !stop
+        if (await stopIfRequested(thread, "🛑 E2E를 멈췄어요.")) return;
+        const result = await runClaude({
+          prompt: buildE2EPrompt({ url: e2e.url, stat, diff, untracked, focus, serverLog: server.logTail() }),
+          workspace: ws,
+          cwd: tmp,
+          thread,
+          abort,
+          tools: [],
+          mcpServers: { playwright: playwrightServer({ outputDir: tmp, url: e2e.url }) },
+          disallowedTools: E2E_DISALLOWED,
+          hint: E2E_HINT,
+          outputSchema: E2E_SCHEMA,
+        });
+        if (!result.ok) {
+          await sendText(thread, result.text);
+          return;
+        }
+        const verdict = parseE2E(result.structured);
+        if (!verdict) {
+          await sendText(thread, `E2E 결과를 읽지 못했어요.\n${result.text}`);
+          return;
+        }
+        await sendText(thread, verdict.report);
+        const shots = (await readdir(tmp, { recursive: true }))
+          .filter((f) => f.endsWith(".png"))
+          .map((f) => path.join(tmp!, f));
+        await sendFiles(thread, shots);
+
+        if (verdict.passed) {
+          // 고치지 않고 다시 돌려 통과한 경우, 해소된 실패 보고서가 다음 요청에 붙지 않게 한다 (리뷰 결과는 그대로 둔다)
+          const s = sessions.get(thread.id)!;
+          if (s.pendingFrom === "e2e") sessions.set(thread.id, { ...s, pendingReview: undefined, pendingFrom: undefined });
+          await thread.send({ content: "🧪 E2E 통과", components: [nextButtons(["pr"])] });
+        } else {
+          sessions.set(thread.id, { ...sessions.get(thread.id)!, pendingReview: verdict.report, pendingFrom: "e2e" });
+          await thread.send({
+            content: "💬 버튼을 누르거나, 고칠 내용을 직접 보내면 위 E2E 결과를 참고해 작업해요.",
+            components: [nextButtons(["fix", "pr"])],
+          });
+        }
+      } finally {
+        await server.stop();
+        if (tmp) await rm(tmp, { recursive: true, force: true });
+      }
+    } finally {
+      running.delete(thread.id);
+    }
+  });
+}
+
+async function reportServerError(thread: ThreadChannel, err: DevServerError, url: string) {
+  // !stop·삭제로 멈춘 경우는 이미 🛑로 응답했다
+  if (err.reason === "aborted") return;
+  if (err.reason === "port-busy") {
+    await thread.send(`포트 사용 중: ${url}에 이미 다른 서버가 떠 있어요. 그 서버를 내리고 다시 시도해 주세요.`);
+    return;
+  }
+  const why = err.reason === "timeout" ? "준비 시간 안에 응답하지 않았어요" : "서버 프로세스가 종료됐어요";
+  await thread.send(`⚠️ dev 서버를 띄우지 못했어요: ${why}.\n\`\`\`\n${(err.log || "(로그 없음)").slice(-1500)}\n\`\`\``);
 }
 
 // ── 6. 스레드 보관(닫기·자동 보관)·삭제 → 작업 공간 정리 ─────────────────
@@ -451,6 +587,10 @@ async function cleanup(target: CleanupTarget) {
 }
 
 // ── 시작 / 종료 ───────────────────────────────────────────────
+cleanupStale(E2E_PID_FILE)
+  .then((n) => n > 0 && console.log(`🧹 이전 실행에서 남은 dev 서버 ${n}개를 내렸어요`))
+  .catch(console.error);
+
 client.once(Events.ClientReady, (c) => {
   console.log(`✅ ${c.user.tag} 온라인 · 채널 ${config.channelIds.size}개 · 프로젝트 ${Object.keys(config.projects).join(", ") || "없음"}`);
 });
@@ -458,7 +598,9 @@ client.once(Events.ClientReady, (c) => {
 for (const sig of ["SIGINT", "SIGTERM"] as const) {
   process.on(sig, () => {
     for (const ctrl of running.values()) ctrl.abort();
-    client.destroy().finally(() => process.exit(0));
+    stopAll()
+      .catch(console.error)
+      .finally(() => client.destroy().finally(() => process.exit(0)));
   });
 }
 

@@ -23,6 +23,10 @@ test("buildE2EPrompt: url·변경·서버 로그가 들어가고, 확인 내용 
   assert.match(long, /잘림/);
   assert.ok(!long.includes("y".repeat(30_001)));
 
+  assert.doesNotMatch(auto, /새 파일/);
+  const withNew = buildE2EPrompt({ ...base, untracked: "src/pages/new.tsx" });
+  assert.match(withNew, /\[새 파일[^\]]*\]\nsrc\/pages\/new\.tsx/);
+
   const noisy = buildE2EPrompt({ ...base, serverLog: "a".repeat(10_000) + "LAST" });
   assert.ok(noisy.includes("LAST"));
   assert.ok(!noisy.includes("a".repeat(5_000)));

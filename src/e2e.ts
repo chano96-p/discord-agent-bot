@@ -33,16 +33,26 @@ export const E2E_HINT = [
   "then the problems found with steps to reproduce. Set `passed` to false if any problem was found.",
 ].join(" ");
 
-export function buildE2EPrompt(opts: { url: string; stat: string; diff: string; focus?: string; serverLog: string }): string {
-  const { url, stat, diff, focus, serverLog } = opts;
+export function buildE2EPrompt(opts: {
+  url: string;
+  stat: string;
+  diff: string;
+  untracked?: string; // 커밋 안 된 새 파일 목록. diff에 나오지 않으므로 따로 받는다
+  focus?: string;
+  serverLog: string;
+}): string {
+  const { url, stat, diff, untracked, focus, serverLog } = opts;
   const truncated = diff.length > DIFF_LIMIT;
   return [
     `dev 서버가 ${url} 에 떠 있어. 이 브랜치의 변경이 화면에서 제대로 동작하는지 브라우저로 확인해줘.`,
     focus ? `확인할 내용: ${focus}` : "아래 변경을 보고 확인할 시나리오를 정해서 확인해줘.",
     `\n[변경 파일]\n${stat}`,
+    untracked && `\n[새 파일 (diff에 없음)]\n${untracked}`,
     `\n[diff]${truncated ? " (길어서 잘림)" : ""}\n${diff.slice(0, DIFF_LIMIT)}`,
     `\n[dev 서버 로그 끝부분]\n${serverLog.slice(-LOG_LIMIT) || "(없음)"}`,
-  ].join("\n");
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 // 패키지가 cli.js를 exports로 열지 않으므로 package.json 위치에서 찾는다.
