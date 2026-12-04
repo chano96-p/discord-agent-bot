@@ -1,4 +1,4 @@
-import { query } from "@anthropic-ai/claude-agent-sdk";
+import { query, type McpServerConfig } from "@anthropic-ai/claude-agent-sdk";
 import type { ThreadChannel } from "discord.js";
 import { config } from "./config.js";
 import { makeCanUseTool } from "./permissions.js";
@@ -21,6 +21,9 @@ export async function runClaude(opts: {
   tools?: string[]; // 생략하면 Claude Code 기본 도구 전체
   hint?: string; // 생략하면 작업 공간 종류별 기본 지침
   outputSchema?: Record<string, unknown>; // 있으면 결과를 이 JSON 스키마로 받아 structured에 담는다
+  cwd?: string; // 있으면 작업 공간 대신 이 폴더에서 세션을 연다 (E2E는 빈 임시 디렉터리). 세션은 cwd별로 저장되므로 resume과 함께 쓰지 않는다
+  mcpServers?: Record<string, McpServerConfig>; // tools를 지정하면 이 서버만 붙는다 (strictMcpConfig)
+  disallowedTools?: string[];
 }): Promise<RunResult> {
   const { prompt, workspace, resume, thread, abort, tools } = opts;
   const status = await thread.send("⏳ 작업 시작");
@@ -39,11 +42,13 @@ export async function runClaude(opts: {
     const q = query({
       prompt,
       options: {
-        cwd: workspace.cwd,
+        cwd: opts.cwd ?? workspace.cwd,
         resume,
         tools,
         // tools는 내장 도구만 제한하고 사용자 설정·claude.ai의 MCP 도구(Slack 전송 등)는 그대로 붙으므로, 도구를 제한할 때는 MCP도 뺀다
         strictMcpConfig: tools !== undefined,
+        mcpServers: opts.mcpServers,
+        disallowedTools: opts.disallowedTools,
         model: config.model,
         // 분류기가 호출마다 허용/거부를 판단하고, 판단이 안 서는 것만 canUseTool(버튼)로 넘어온다
         permissionMode: "auto",
