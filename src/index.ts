@@ -16,7 +16,7 @@ import { config } from "./config.js";
 import { cleanupStale, DevServerError, originBusy, startDevServer, stopAll, withOriginLock } from "./devserver.js";
 import { buildE2EPrompt, E2E_DISALLOWED, E2E_HINT, E2E_SCHEMA, parseE2E, playwrightServer } from "./e2e.js";
 import { jobLog } from "./jobLog.js";
-import { outcomeFromAbort, type RunEnd, type RunKind } from "./jobs.js";
+import { outcomeFromAbort, type Outcome, type RunEnd, type RunKind } from "./jobs.js";
 import { decideRound, LOOP_FIX_PROMPT, loopSummary, parseManual, type LoopEnd } from "./loop.js";
 import { cleanupThread, openPullRequest, type CleanupTarget } from "./pr.js";
 import { JobQueue } from "./queue.js";
@@ -435,6 +435,13 @@ async function reviewLoop(thread: ThreadChannel) {
 
 const loopStopped = (thread: ThreadChannel) => stopIfRequested(thread, "🛑 자동 리뷰 루프를 멈췄어요.");
 
+// dev 서버를 띄우다 멈춘 E2E의 결과. Claude를 실행하기 전이므로 !stop·삭제는 cancelled다
+function serverStartOutcome(signal: AbortSignal): Outcome {
+  if (!signal.aborted) return "prep_failed";
+  const outcome = outcomeFromAbort(signal.reason);
+  return outcome === "stopped" || outcome === "thread_deleted" ? "cancelled" : outcome;
+}
+
 // 루프 단계 사이에 들어온 !stop·삭제는 시작하지 못한 다음 단계의 실행으로 기록한다
 async function loopStoppedBefore(thread: ThreadChannel, next: RunKind): Promise<boolean> {
   if (!(await loopStopped(thread))) return false;
@@ -524,15 +531,14 @@ async function runE2E(thread: ThreadChannel, focus?: string) {
         pidFile: E2E_PID_FILE,
       }).catch(async (err) => {
         if (!(err instanceof DevServerError)) {
-          jobLog.end(runId, { outcome: abort.signal.aborted ? outcomeFromAbort(abort.signal.reason) : "prep_failed" });
+          jobLog.end(runId, { outcome: serverStartOutcome(abort.signal) });
           throw err;
         }
         await reportServerError(thread, err, e2e.url);
       });
       if (!server) {
         // 서버를 띄우는 중의 !stop·삭제도 여기로 온다
-        const outcome = abort.signal.aborted ? outcomeFromAbort(abort.signal.reason) : "prep_failed";
-        jobLog.end(runId, { outcome, workspace: ws });
+        jobLog.end(runId, { outcome: serverStartOutcome(abort.signal) });
         return;
       }
 

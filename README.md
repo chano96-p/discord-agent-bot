@@ -139,7 +139,7 @@ pnpm dev
 | `event` | 쓰는 때 | 필드 |
 |---|---|---|
 | `boot` | 봇 프로세스가 뜰 때 | `v`, `at` |
-| `start` | 실행이 대기열에서 나와 시작될 때 | `v`, `runId`, `threadId`, `threadName`, `kind`, `queuedAt`(대기열에 들어간 시각. 요청 하나에서 처음 시작하는 실행에만 있고, `pr`에는 없음), `at` |
+| `start` | 실행이 대기열에서 나와 시작될 때 | `v`, `runId`, `threadId`, `threadName`, `kind`, `queuedAt`(대기열에 들어간 시각. 요청 하나에서 처음 시작하는 실행에만 있음. `pr`은 대기 중 취소된 경우에만 있음), `at` |
 | `end` | 결과가 정해질 때 | `v`, `runId`, `at`, `outcome`, `jobId`, `workspace`(`job`·`worktree`), `tag`(worktree만), `cwd`, `sessionId`, `sdkSubtype`, `costUsd` |
 
 - `v`는 형식 버전(지금 1), 시각은 ISO 8601(UTC)입니다.
@@ -160,7 +160,7 @@ pnpm dev
 | `timeout` | `JOB_TIMEOUT_SEC` 초과 |
 | `stopped` | `!stop` |
 | `thread_deleted` | 실행 중 스레드 삭제 |
-| `cancelled` | Claude 실행 전에 `!stop`·삭제로 멈춤(대기열, 작업 공간 준비 중, 루프 단계 사이) |
+| `cancelled` | Claude 실행 전에 `!stop`·삭제로 멈춤(대기열, 작업 공간 준비 중, 루프 단계 사이, E2E dev 서버 기동 중) |
 | `prep_failed` | 작업 공간 준비나 E2E dev 서버 기동 실패 |
 | `exception` | 그 밖의 예외 |
 | `shutdown` | 실행 중 봇이 SIGINT/SIGTERM으로 종료됨(launchd 재시작 포함). 종료 중에 대기열에서 시작된 실행도 바로 이 값으로 끝남 |
