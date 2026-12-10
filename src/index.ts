@@ -464,8 +464,9 @@ async function stopIfRequested(thread: ThreadChannel, message: string): Promise<
 
 async function finishLoop(thread: ThreadChannel, end: LoopEnd) {
   const left = end.verdict.high + end.verdict.medium > 0;
-  // 수정 단계가 성공하면 pendingReview가 비워지므로, 고치기 버튼이 쓸 리뷰를 다시 넣는다
-  sessions.set(thread.id, { ...sessions.get(thread.id)!, pendingReview: left ? end.verdict.review : undefined, pendingFrom: "review" });
+  // 수정 단계가 성공하면 pendingReview가 비워지므로 마지막 리뷰를 다시 넣는다.
+  // 통과해도 남긴다: 작업 세션은 스레드를 읽지 못해서, 비우면 "LOW도 고쳐줘"에 리뷰 내용이 전달되지 않는다
+  sessions.set(thread.id, { ...sessions.get(thread.id)!, pendingReview: end.verdict.review, pendingFrom: "review" });
   await thread.send({ content: loopSummary(end), components: [nextButtons(withE2E(thread, left ? ["fix", "pr"] : ["pr"]))] });
 }
 
@@ -475,7 +476,8 @@ async function offerAfterSkip(thread: ThreadChannel) {
   const last = state.lastReview!;
   // 개수가 없는 예전 기록은 남은 지적이 있다고 본다
   const left = last.high === undefined || (last.high ?? 0) + (last.medium ?? 0) > 0;
-  sessions.set(thread.id, { ...state, pendingReview: left ? last.text : undefined, pendingFrom: "review" });
+  // 통과한 리뷰도 남긴다 (finishLoop와 같은 이유)
+  sessions.set(thread.id, { ...state, pendingReview: last.text, pendingFrom: "review" });
   await thread.send({ content: "직전 리뷰 결과 기준이에요.", components: [nextButtons(withE2E(thread, left ? ["fix", "pr"] : ["pr"]))] });
 }
 
