@@ -363,14 +363,14 @@ async function reviewOnce(
   if (prev) await thread.send("🔁 직전 리뷰 이후 바뀐 부분만 재리뷰해요.");
   const runId = startRun(thread, "review");
   jobLog.note(runId, { workspace: ws });
-  if (await stopIfRequested(thread, "🛑 리뷰를 시작하기 전에 멈췄어요.")) {
-    jobLog.end(runId, { outcome: "cancelled", workspace: ws });
-    return;
-  }
-
   const abort = new AbortController();
   running.set(thread.id, abort);
+  // 시작 줄을 쓴 뒤로는 어디서 빠져나가도 끝 줄이 남도록 바로 try로 감싼다
   try {
+    if (await stopIfRequested(thread, "🛑 리뷰를 시작하기 전에 멈췄어요.")) {
+      jobLog.end(runId, { outcome: "cancelled" });
+      return;
+    }
     const result = await runClaude({
       prompt,
       workspace: ws,
@@ -506,13 +506,14 @@ async function runE2E(thread: ThreadChannel, focus?: string) {
   await withOriginLock(e2e.url, async () => {
     const runId = startRun(thread, "e2e");
     jobLog.note(runId, { workspace: ws });
-    if (await stopIfRequested(thread, "🛑 E2E를 시작하기 전에 멈췄어요.")) {
-      jobLog.end(runId, { outcome: "cancelled", workspace: ws });
-      return;
-    }
     const abort = new AbortController();
     running.set(thread.id, abort);
+    // 시작 줄을 쓴 뒤로는 어디서 빠져나가도 끝 줄이 남도록 바로 try로 감싼다
     try {
+      if (await stopIfRequested(thread, "🛑 E2E를 시작하기 전에 멈췄어요.")) {
+        jobLog.end(runId, { outcome: "cancelled" });
+        return;
+      }
       await thread.send(`🚀 dev 서버 띄우는 중: \`${e2e.start}\``);
       const server = await startDevServer({
         cwd: ws.cwd,
@@ -522,7 +523,10 @@ async function runE2E(thread: ThreadChannel, focus?: string) {
         signal: abort.signal,
         pidFile: E2E_PID_FILE,
       }).catch(async (err) => {
-        if (!(err instanceof DevServerError)) throw err;
+        if (!(err instanceof DevServerError)) {
+          jobLog.end(runId, { outcome: abort.signal.aborted ? outcomeFromAbort(abort.signal.reason) : "prep_failed" });
+          throw err;
+        }
         await reportServerError(thread, err, e2e.url);
       });
       if (!server) {

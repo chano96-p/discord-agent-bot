@@ -128,6 +128,26 @@ test("end: 넘긴 값이 note보다 우선하고, 넘기지 않은 값은 note �
   assert.equal(end.costUsd, 0.1);
 });
 
+test("endAllRunning 이후에 시작한 실행은 바로 shutdown으로 끝낸다", () => {
+  const { log, read } = newLog();
+  log.endAllRunning("shutdown");
+  const runId = log.start({ threadId: "t1", kind: "work" });
+  log.end(runId, { outcome: "ok" });
+  const lines = read();
+  assert.deepEqual(
+    lines.map((l) => [l.event, l.outcome]),
+    [["start", undefined], ["end", "shutdown"]],
+  );
+});
+
+test("모르는 runId에 note·end를 해도 아무 줄도 쓰지 않는다", () => {
+  const { log, read } = newLog();
+  log.boot();
+  log.note("unknown", { sessionId: "s1" });
+  log.end("unknown", { outcome: "ok" });
+  assert.deepEqual(read().map((l) => l.event), ["boot"]);
+});
+
 test("쓸 수 없는 경로여도 throw하지 않는다 (job을 실패시키지 않음)", () => {
   const log = new JobLog("/nonexistent/dir/jobs.jsonl", () => AT);
   const original = console.error;

@@ -139,10 +139,14 @@ pnpm dev
 | `event` | 쓰는 때 | 필드 |
 |---|---|---|
 | `boot` | 봇 프로세스가 뜰 때 | `v`, `at` |
-| `start` | 실행이 대기열에서 나와 시작될 때 | `v`, `runId`, `threadId`, `threadName`, `kind`, `queuedAt`(대기열에 들어간 시각, 그 스레드의 첫 실행에만), `at` |
+| `start` | 실행이 대기열에서 나와 시작될 때 | `v`, `runId`, `threadId`, `threadName`, `kind`, `queuedAt`(대기열에 들어간 시각. 요청 하나에서 처음 시작하는 실행에만 있고, `pr`에는 없음), `at` |
 | `end` | 결과가 정해질 때 | `v`, `runId`, `at`, `outcome`, `jobId`, `workspace`(`job`·`worktree`), `tag`(worktree만), `cwd`, `sessionId`, `sdkSubtype`, `costUsd` |
 
 - `v`는 형식 버전(지금 1), 시각은 ISO 8601(UTC)입니다.
+- **필수 필드:** 모든 줄의 `v`·`event`·`at`, `start` 줄의 `runId`·`threadId`·`kind`, `end` 줄의 `runId`·`outcome`. 그 밖의 값은 모르면 키 자체가 없습니다. 예외로 `sdkSubtype`·`costUsd`는 키가 항상 있고, 값이 없으면 `null`입니다.
+- `threadName`은 스레드 이름이고, 봇이 만든 스레드는 첫 요청 프롬프트의 앞 80자입니다. 외부에 보일 화면에서는 가려야 할 수 있습니다.
+- `end`의 작업 공간·세션 값은 실행 도중 알게 된 것까지 채웁니다(`shutdown` 끝 줄 포함).
+- 결과 형식(JSON 스키마)을 읽지 못한 실행도 SDK result가 성공이면 `ok`입니다. `outcome`은 SDK 결과 기준입니다.
 - `kind`: `work`(작업, 자동 리뷰 루프의 수정 단계 포함) · `review`(`!review`, 루프의 리뷰 단계) · `e2e` · `pr`(`!pr`의 커밋 메시지 작성)
 - 시작하지 못하고 끝난 실행(대기 중 취소 등)은 `start`와 `end`를 연달아 씁니다. 같은 `runId`의 `end`는 한 번만 씁니다.
 - **오류 메시지 원문은 쓰지 않습니다.** 회사 코드나 대화 내용이 섞일 수 있어 `outcome`과 SDK의 `sdkSubtype`만 남깁니다.
@@ -159,7 +163,7 @@ pnpm dev
 | `cancelled` | Claude 실행 전에 `!stop`·삭제로 멈춤(대기열, 작업 공간 준비 중, 루프 단계 사이) |
 | `prep_failed` | 작업 공간 준비나 E2E dev 서버 기동 실패 |
 | `exception` | 그 밖의 예외 |
-| `shutdown` | 실행 중 봇이 SIGINT/SIGTERM으로 종료됨(launchd 재시작 포함) |
+| `shutdown` | 실행 중 봇이 SIGINT/SIGTERM으로 종료됨(launchd 재시작 포함). 종료 중에 대기열에서 시작된 실행도 바로 이 값으로 끝남 |
 
 `end`가 없는 실행은 읽는 쪽이 판정합니다. 마지막 `boot`보다 먼저 시작했으면 봇이 비정상 종료된 것이고(`interrupted`), 그 뒤에 시작했으면 아직 실행 중입니다.
 

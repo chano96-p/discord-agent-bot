@@ -41,6 +41,8 @@ function defined<T extends object>(o: T): Partial<T> {
 export class JobLog {
   // 끝나지 않은 실행 → 실행 중에 알게 된 값. 종료 핸들러는 runId만 알므로 끝 줄을 채우려면 여기에 모아 둬야 한다
   private readonly open = new Map<string, RunNote>();
+  // 종료 중에도 대기열의 다음 job이 시작될 수 있다. 그 실행에 끝 줄이 없으면 interrupted로 잘못 보인다
+  private closed = false;
 
   constructor(
     private readonly file: string,
@@ -62,6 +64,7 @@ export class JobLog {
       kind: s.kind,
       queuedAt: s.queuedAt?.toISOString(),
     });
+    if (this.closed) this.end(runId, { outcome: "shutdown" });
     return runId;
   }
 
@@ -92,6 +95,7 @@ export class JobLog {
   }
 
   endAllRunning(outcome: "shutdown"): void {
+    this.closed = true;
     for (const runId of [...this.open.keys()]) this.end(runId, { outcome });
   }
 

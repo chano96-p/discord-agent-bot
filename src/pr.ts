@@ -38,14 +38,16 @@ function pendingRange(ws: Worktree, state: ThreadState): string {
 async function describeChanges(ws: Worktree, sessionId: string | undefined, thread: ThreadChannel): Promise<Description> {
   const runId = jobLog.start({ threadId: thread.id, threadName: thread.name, kind: "pr" });
   jobLog.note(runId, { workspace: ws, sessionId });
-  let end: RunEnd = { outcome: "exception", workspace: ws, sessionId };
-  const staged = (await git(ws.cwd, "diff", "--cached")).slice(0, DIFF_LIMIT / 2);
-  const stat = await git(ws.cwd, "diff", "--cached", "--merge-base", "--stat", ws.base);
-  const whole = (await git(ws.cwd, "diff", "--cached", "--merge-base", ws.base)).slice(0, DIFF_LIMIT);
-
+  // 세션 id는 넣지 않는다. 분기한 세션 id를 note로 받으므로, 여기 값이 그것을 덮으면 안 된다
+  let end: RunEnd = { outcome: "exception" };
   const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort("timeout"), config.jobTimeoutMs);
+  let timer: NodeJS.Timeout | undefined;
   try {
+    const staged = (await git(ws.cwd, "diff", "--cached")).slice(0, DIFF_LIMIT / 2);
+    const stat = await git(ws.cwd, "diff", "--cached", "--merge-base", "--stat", ws.base);
+    const whole = (await git(ws.cwd, "diff", "--cached", "--merge-base", ws.base)).slice(0, DIFF_LIMIT);
+
+    timer = setTimeout(() => abort.abort("timeout"), config.jobTimeoutMs);
     const q = query({
       prompt: [
         "이 브랜치의 작업을 커밋하고 draft PR을 만들려고 한다.",
@@ -73,8 +75,6 @@ async function describeChanges(ws: Worktree, sessionId: string | undefined, thre
         // 분기한 세션이라 원래 세션과 다른 id가 온다
         end = { ...end, ...outcomeFromResult(m), sessionId: m.session_id, costUsd: m.total_cost_usd };
         if (m.subtype === "success" && !m.is_error && m.structured_output) return m.structured_output as Description;
-        // 성공했지만 결과 형식이 없으면 기록상으로도 실패로 본다
-        if (end.outcome === "ok") end = { ...end, outcome: "exception" };
         // API 오류로 끝난 턴(is_error)은 subtype이 success라 원인을 result 텍스트로 보여준다
         throw new Error(`커밋 메시지 작성 실패 (${m.subtype === "success" && m.is_error ? m.result : m.subtype})`);
       }
