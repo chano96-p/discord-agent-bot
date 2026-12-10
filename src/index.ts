@@ -278,6 +278,7 @@ async function workOnce(
       sessions.set(thread.id, state);
     }
     fallback = { outcome: "exception", workspace: state.workspace, sessionId: state.sessionId };
+    jobLog.note(runId, { workspace: state.workspace, sessionId: state.sessionId });
 
     // 작업 공간을 준비하는 동안 들어온 !stop
     if (await stopIfRequested(thread, "🛑 작업을 시작하기 전에 멈췄어요.")) {
@@ -296,7 +297,14 @@ async function workOnce(
     if (state.pendingReview && !inLoop) await thread.send(`📎 직전 \`!${from}\` 결과를 함께 전달했어요.`);
 
     try {
-      const result = await runClaude({ prompt: fullPrompt, workspace, resume: state.sessionId, thread, abort });
+      const result = await runClaude({
+        prompt: fullPrompt,
+        workspace,
+        resume: state.sessionId,
+        thread,
+        abort,
+        onSession: (sessionId) => jobLog.note(runId, { sessionId }),
+      });
       jobLog.end(runId, endFromResult(result, workspace, state.sessionId));
       // 중단·실패하면 리뷰 결과를 남겨 다음 요청에 다시 붙인다
       const pendingReview = result.ok ? undefined : state.pendingReview;
@@ -354,6 +362,7 @@ async function reviewOnce(
   }
   if (prev) await thread.send("🔁 직전 리뷰 이후 바뀐 부분만 재리뷰해요.");
   const runId = startRun(thread, "review");
+  jobLog.note(runId, { workspace: ws });
   if (await stopIfRequested(thread, "🛑 리뷰를 시작하기 전에 멈췄어요.")) {
     jobLog.end(runId, { outcome: "cancelled", workspace: ws });
     return;
@@ -370,6 +379,7 @@ async function reviewOnce(
       tools: REVIEW_TOOLS,
       hint: REVIEW_HINT,
       outputSchema: REVIEW_SCHEMA,
+      onSession: (sessionId) => jobLog.note(runId, { sessionId }),
     });
     jobLog.end(runId, endFromResult(result, ws));
     if (!result.ok) {
@@ -495,6 +505,7 @@ async function runE2E(thread: ThreadChannel, focus?: string) {
   if (originBusy(e2e.url)) await thread.send("⏸️ 같은 포트의 E2E가 끝나길 기다려요.");
   await withOriginLock(e2e.url, async () => {
     const runId = startRun(thread, "e2e");
+    jobLog.note(runId, { workspace: ws });
     if (await stopIfRequested(thread, "🛑 E2E를 시작하기 전에 멈췄어요.")) {
       jobLog.end(runId, { outcome: "cancelled", workspace: ws });
       return;
@@ -543,6 +554,7 @@ async function runE2E(thread: ThreadChannel, focus?: string) {
           disallowedTools: E2E_DISALLOWED,
           hint: E2E_HINT,
           outputSchema: E2E_SCHEMA,
+          onSession: (sessionId) => jobLog.note(runId, { sessionId }),
         });
         jobLog.end(runId, endFromResult(result, ws));
         if (!result.ok) {

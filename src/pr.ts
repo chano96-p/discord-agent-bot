@@ -37,6 +37,7 @@ function pendingRange(ws: Worktree, state: ThreadState): string {
 // base는 다른 스레드의 fetch로 앞서갈 수 있으므로 merge-base와 비교한다.
 async function describeChanges(ws: Worktree, sessionId: string | undefined, thread: ThreadChannel): Promise<Description> {
   const runId = jobLog.start({ threadId: thread.id, threadName: thread.name, kind: "pr" });
+  jobLog.note(runId, { workspace: ws, sessionId });
   let end: RunEnd = { outcome: "exception", workspace: ws, sessionId };
   const staged = (await git(ws.cwd, "diff", "--cached")).slice(0, DIFF_LIMIT / 2);
   const stat = await git(ws.cwd, "diff", "--cached", "--merge-base", "--stat", ws.base);
@@ -67,6 +68,7 @@ async function describeChanges(ws: Worktree, sessionId: string | undefined, thre
     });
 
     for await (const m of q) {
+      if (m.type === "system" && m.subtype === "init") jobLog.note(runId, { sessionId: m.session_id });
       if (m.type === "result") {
         // 분기한 세션이라 원래 세션과 다른 id가 온다
         end = { ...end, ...outcomeFromResult(m), sessionId: m.session_id, costUsd: m.total_cost_usd };

@@ -105,6 +105,29 @@ test("endAllRunning: 끝나지 않은 실행에만 shutdown 끝 줄을 쓴다", 
   );
 });
 
+test("note: 실행 중에 알게 된 작업 공간·세션을 shutdown 끝 줄에도 남긴다", () => {
+  const { log, read } = newLog();
+  const runId = log.start({ threadId: "t1", kind: "work" });
+  log.note(runId, { workspace: worktree });
+  log.note(runId, { sessionId: "s1" });
+  log.endAllRunning("shutdown");
+  const end = read()[1];
+  assert.equal(end.outcome, "shutdown");
+  assert.equal(end.workspace, "worktree");
+  assert.equal(end.sessionId, "s1");
+});
+
+test("end: 넘긴 값이 note보다 우선하고, 넘기지 않은 값은 note 값을 쓴다", () => {
+  const { log, read } = newLog();
+  const runId = log.start({ threadId: "t1", kind: "work" });
+  log.note(runId, { workspace: worktree, sessionId: "old" });
+  log.end(runId, { outcome: "ok", sessionId: "new", costUsd: 0.1 });
+  const end = read()[1];
+  assert.equal(end.sessionId, "new");
+  assert.equal(end.cwd, worktree.cwd);
+  assert.equal(end.costUsd, 0.1);
+});
+
 test("쓸 수 없는 경로여도 throw하지 않는다 (job을 실패시키지 않음)", () => {
   const log = new JobLog("/nonexistent/dir/jobs.jsonl", () => AT);
   const original = console.error;

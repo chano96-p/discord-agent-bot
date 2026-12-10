@@ -33,6 +33,7 @@ export async function runClaude(opts: {
   cwd?: string; // 있으면 작업 공간 대신 이 폴더에서 세션을 연다 (E2E는 빈 임시 디렉터리). 세션은 cwd별로 저장되므로 resume과 함께 쓰지 않는다
   mcpServers?: Record<string, McpServerConfig>; // tools를 지정하면 이 서버만 붙는다 (strictMcpConfig)
   disallowedTools?: string[];
+  onSession?: (sessionId: string) => void; // 세션 id를 알게 되는 즉시 알린다 (실행 기록이 중간에 끊겨도 남도록)
 }): Promise<RunResult> {
   const { prompt, workspace, resume, thread, abort, tools } = opts;
   const status = await thread.send("⏳ 작업 시작");
@@ -75,6 +76,7 @@ export async function runClaude(opts: {
     for await (const m of q) {
       if (m.type === "system" && m.subtype === "init") {
         result.sessionId = m.session_id;
+        opts.onSession?.(m.session_id);
       } else if (m.type === "assistant") {
         for (const block of m.message.content) {
           if (block.type === "tool_use") updateStatus(`${block.name} 사용 중`);

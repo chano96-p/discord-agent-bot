@@ -31,8 +31,16 @@ export type RunEnd = {
 
 const VERSION = 1;
 
+export type RunNote = Omit<RunEnd, "outcome">;
+
+// undefined인 값이 앞서 note한 값을 지우지 않게 뺀다
+function defined<T extends object>(o: T): Partial<T> {
+  return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as Partial<T>;
+}
+
 export class JobLog {
-  private readonly open = new Set<string>();
+  // 끝나지 않은 실행 → 실행 중에 알게 된 값. 종료 핸들러는 runId만 알므로 끝 줄을 채우려면 여기에 모아 둬야 한다
+  private readonly open = new Map<string, RunNote>();
 
   constructor(
     private readonly file: string,
@@ -45,7 +53,7 @@ export class JobLog {
 
   start(s: RunStart): string {
     const runId = randomUUID();
-    this.open.add(runId);
+    this.open.set(runId, {});
     this.write({
       event: "start",
       runId,
@@ -57,9 +65,17 @@ export class JobLog {
     return runId;
   }
 
+  note(runId: string, info: RunNote): void {
+    const prev = this.open.get(runId);
+    if (prev) this.open.set(runId, { ...prev, ...defined(info) });
+  }
+
   // 종료 핸들러가 먼저 shutdown을 쓴 뒤 늦게 도착한 end, finally의 대비용 end가 겹치므로 처음 한 번만 쓴다
-  end(runId: string, e: RunEnd): void {
-    if (!this.open.delete(runId)) return;
+  end(runId: string, given: RunEnd): void {
+    const noted = this.open.get(runId);
+    if (!noted) return;
+    this.open.delete(runId);
+    const e: RunEnd = { ...noted, ...defined(given), outcome: given.outcome };
     const ws = e.workspace;
     this.write({
       event: "end",
@@ -76,7 +92,7 @@ export class JobLog {
   }
 
   endAllRunning(outcome: "shutdown"): void {
-    for (const runId of [...this.open]) this.end(runId, { outcome });
+    for (const runId of [...this.open.keys()]) this.end(runId, { outcome });
   }
 
   // 프로세스 종료 직전에도 줄이 남도록 동기로 쓴다. 기록 실패가 job을 실패시키면 안 되므로 예외는 삼킨다
