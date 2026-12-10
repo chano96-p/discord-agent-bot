@@ -10,6 +10,8 @@ src/
 ├── runner.ts       Claude 실행기: Agent SDK, 진행 상황 표시, 타임아웃
 ├── permissions.ts  권한 승인: 디스코드 버튼
 ├── sessions.ts     세션 저장소: 스레드 → 작업 공간 + session_id
+├── jobs.ts         실행 기록(jobs.jsonl): 형식과 쓰기, 결과 판정
+├── jobLog.ts       실행 기록 파일 위치(AGENT_ROOT/jobs.jsonl)
 ├── reply.ts        결과 회신: 긴 응답·생성 파일 첨부
 ├── pr.ts           !pr: 커밋 → push 승인 → draft PR, 스레드 보관 시 정리
 ├── review.ts       !review: 리뷰 프롬프트·지침·결과 스키마, 리뷰 결과를 다음 요청에 넘기기
@@ -127,6 +129,39 @@ pnpm dev
 - 작업 중에 스레드를 삭제하면 작업을 중단하고, 끝난 뒤 위 규칙대로 정리합니다.
 - 봇이 꺼져 있는 동안 보관·삭제된 스레드는 정리되지 않습니다.
 - push와 PR 생성은 기본적으로 이 맥북의 git 인증과 활성 `gh` 계정을 씁니다. 레포마다 다른 계정을 쓰려면 `projects.json`에 `"ghUser": "<계정>"`을 넣습니다. 그 계정은 `gh auth login`으로 등록되어 있어야 하고, 활성 계정은 바뀌지 않습니다.
+
+## 실행 기록 (`jobs.jsonl`)
+
+봇은 Claude를 실행할 때마다 결과를 `AGENT_ROOT/jobs.jsonl`(기본 `~/.agent/jobs.jsonl`)에 남깁니다. [tokentrail](https://github.com/chano96-p/tokentrail)이 이 파일을 읽어 "job이 왜 멈췄나"를 보여 주며, **이 절이 형식의 기준**입니다. 형식을 바꾸면 `v`를 올리고 tokentrail 파서도 함께 고칩니다.
+
+한 줄이 JSON 객체 하나이고, 줄은 세 종류입니다.
+
+| `event` | 쓰는 때 | 필드 |
+|---|---|---|
+| `boot` | 봇 프로세스가 뜰 때 | `v`, `at` |
+| `start` | 실행이 대기열에서 나와 시작될 때 | `v`, `runId`, `threadId`, `threadName`, `kind`, `queuedAt`(대기열에 들어간 시각, 그 스레드의 첫 실행에만), `at` |
+| `end` | 결과가 정해질 때 | `v`, `runId`, `at`, `outcome`, `jobId`, `workspace`(`job`·`worktree`), `tag`(worktree만), `cwd`, `sessionId`, `sdkSubtype`, `costUsd` |
+
+- `v`는 형식 버전(지금 1), 시각은 ISO 8601(UTC)입니다.
+- `kind`: `work`(작업, 자동 리뷰 루프의 수정 단계 포함) · `review`(`!review`, 루프의 리뷰 단계) · `e2e` · `pr`(`!pr`의 커밋 메시지 작성)
+- 시작하지 못하고 끝난 실행(대기 중 취소 등)은 `start`와 `end`를 연달아 씁니다. 같은 `runId`의 `end`는 한 번만 씁니다.
+- **오류 메시지 원문은 쓰지 않습니다.** 회사 코드나 대화 내용이 섞일 수 있어 `outcome`과 SDK의 `sdkSubtype`만 남깁니다.
+- 기록 쓰기에 실패해도 job은 그대로 진행하고 콘솔에 오류만 남깁니다.
+
+| `outcome` | 뜻 |
+|---|---|
+| `ok` | 정상 종료 |
+| `api_error` | API 오류로 끝난 턴(인증 만료 등. SDK result가 success이지만 `is_error`) |
+| `sdk_error` | SDK result가 success가 아님(`sdkSubtype`에 `error_max_turns` 등) |
+| `timeout` | `JOB_TIMEOUT_SEC` 초과 |
+| `stopped` | `!stop` |
+| `thread_deleted` | 실행 중 스레드 삭제 |
+| `cancelled` | Claude 실행 전에 `!stop`·삭제로 멈춤(대기열, 작업 공간 준비 중, 루프 단계 사이) |
+| `prep_failed` | 작업 공간 준비나 E2E dev 서버 기동 실패 |
+| `exception` | 그 밖의 예외 |
+| `shutdown` | 실행 중 봇이 SIGINT/SIGTERM으로 종료됨(launchd 재시작 포함) |
+
+`end`가 없는 실행은 읽는 쪽이 판정합니다. 마지막 `boot`보다 먼저 시작했으면 봇이 비정상 종료된 것이고(`interrupted`), 그 뒤에 시작했으면 아직 실행 중입니다.
 
 ## 상시 구동 (launchd)
 

@@ -15,6 +15,8 @@ import { FIX_PROMPT, NEXT_LABEL, NEXT_PREFIX, nextButtons, type NextAction } fro
 import { config } from "./config.js";
 import { cleanupStale, DevServerError, originBusy, startDevServer, stopAll, withOriginLock } from "./devserver.js";
 import { buildE2EPrompt, E2E_DISALLOWED, E2E_HINT, E2E_SCHEMA, parseE2E, playwrightServer } from "./e2e.js";
+import { jobLog } from "./jobLog.js";
+import { outcomeFromAbort, type RunEnd, type RunKind } from "./jobs.js";
 import { decideRound, LOOP_FIX_PROMPT, loopSummary, parseManual, type LoopEnd } from "./loop.js";
 import { cleanupThread, openPullRequest, type CleanupTarget } from "./pr.js";
 import { JobQueue } from "./queue.js";
@@ -31,9 +33,9 @@ import {
   type ReviewVerdict,
 } from "./review.js";
 import { sendFiles, sendText } from "./reply.js";
-import { runClaude } from "./runner.js";
+import { runClaude, type RunResult } from "./runner.js";
 import { sessions, type ThreadState } from "./sessions.js";
-import { diffStat, listOutputs, parseTag, prepareWorkspace } from "./workspace.js";
+import { diffStat, listOutputs, parseTag, prepareWorkspace, type Workspace } from "./workspace.js";
 
 const client = new Client({
   intents: [
@@ -52,6 +54,8 @@ const deletedWhileBusy = new Map<string, CleanupTarget>();
 const stopRequested = new Set<string>();
 // 실행 중인 !pr. 커밋 메시지 작성은 중단 경로가 없으므로 !stop에 멈춘다고 답하지 않는다 (push는 승인 버튼에서 거부)
 const prRunning = new Set<string>();
+// 대기열에 들어간 시각. 그 스레드에서 처음 시작하는 실행의 기록에 붙인다
+const queuedAt = new Map<string, Date>();
 // 봇이 강제 종료돼 남은 dev 서버를 다음 기동 때 찾아 내리기 위한 기록
 const E2E_PID_FILE = path.join(config.root, "e2e-servers.json");
 
@@ -85,7 +89,7 @@ async function onNewRequest(msg: Message) {
   }
   if (!prompt) return;
   const thread = await msg.startThread({ name: prompt.slice(0, 80) });
-  await enqueue(thread, () => runJob(thread, prompt, tag, manual));
+  await enqueue(thread, "work", () => runJob(thread, prompt, tag, manual));
 }
 
 // 스레드 안 메시지 → 같은 작업 공간·세션으로 이어서 작업
@@ -99,7 +103,7 @@ async function onThreadMessage(msg: Message, thread: ThreadChannel) {
     }
     const ctrl = running.get(thread.id);
     if (ctrl || inFlight.has(thread.id)) {
-      ctrl?.abort();
+      ctrl?.abort("stop");
       stopRequested.add(thread.id);
       await msg.react("🛑");
     } else {
@@ -117,35 +121,35 @@ async function onThreadMessage(msg: Message, thread: ThreadChannel) {
   const e2e = text.match(/^!e2e(?:\s+([\s\S]*))?$/);
   if (e2e) {
     const focus = e2e[1]?.trim() || undefined;
-    await enqueue(thread, () => runE2E(thread, focus));
+    await enqueue(thread, "e2e", () => runE2E(thread, focus));
     return;
   }
 
   if (text === "!review all") {
-    await enqueue(thread, () => runReview(thread, true));
+    await enqueue(thread, "review", () => runReview(thread, true));
     return;
   }
 
   const { manual, text: prompt } = parseManual(text);
   if (!prompt) return;
-  await enqueue(thread, () => runJob(thread, prompt, undefined, manual));
+  await enqueue(thread, "work", () => runJob(thread, prompt, undefined, manual));
 }
 
 // 명령 입력과 다음 행동 버튼이 같은 경로로 실행된다
 async function runAction(thread: ThreadChannel, action: NextAction) {
-  if (action === "review") return enqueue(thread, () => runReview(thread, false));
+  if (action === "review") return enqueue(thread, "review", () => runReview(thread, false));
   if (action === "fix") {
     // 이전 리뷰 메시지의 버튼을 누른 경우: 리뷰 결과가 이미 다음 요청에 쓰였으면 고칠 기준이 없다
     if (!sessions.get(thread.id)?.pendingReview) {
       await thread.send("넘길 리뷰·E2E 결과가 없어요. `!review`·`!e2e`로 다시 확인하거나 고칠 내용을 직접 보내주세요.");
       return;
     }
-    return enqueue(thread, () => runJob(thread, FIX_PROMPT));
+    return enqueue(thread, "work", () => runJob(thread, FIX_PROMPT));
   }
-  if (action === "e2e") return enqueue(thread, () => runE2E(thread));
+  if (action === "e2e") return enqueue(thread, "e2e", () => runE2E(thread));
   if (action === "pr") {
     // 대기열에서 기다리는 동안 상태가 바뀔 수 있으므로 실행 시점에 읽는다
-    return enqueue(thread, async () => {
+    return enqueue(thread, "pr", async () => {
       prRunning.add(thread.id);
       try {
         await openPullRequest(thread, sessions.get(thread.id)!);
@@ -187,19 +191,23 @@ client.on(Events.InteractionCreate, async (i) => {
 });
 
 // ── 2. 작업 큐 ────────────────────────────────────────────────
-async function enqueue(thread: ThreadChannel, task: () => Promise<void>) {
+async function enqueue(thread: ThreadChannel, kind: RunKind, task: () => Promise<void>) {
   if (inFlight.has(thread.id)) {
     await thread.send("이 스레드의 이전 작업이 아직 진행 중이에요. 끝난 뒤 다시 보내주세요.");
     return;
   }
   inFlight.add(thread.id);
   stopRequested.delete(thread.id);
+  queuedAt.set(thread.id, new Date());
   if (queue.isFull) await thread.send(`⏸️ 대기 중 (대기열 ${queue.pending + 1}번째)`);
 
   queue
     .run(async () => {
       // 대기 중에 !stop·삭제된 작업은 시작하지 않는다
-      if (await stopIfRequested(thread, "🛑 대기 중이던 작업을 취소했어요.")) return;
+      if (await stopIfRequested(thread, "🛑 대기 중이던 작업을 취소했어요.")) {
+        jobLog.end(startRun(thread, kind), { outcome: "cancelled" });
+        return;
+      }
       await task();
     })
     .catch(async (err) => {
@@ -209,6 +217,7 @@ async function enqueue(thread: ThreadChannel, task: () => Promise<void>) {
     .finally(() => {
       inFlight.delete(thread.id);
       stopRequested.delete(thread.id);
+      queuedAt.delete(thread.id);
       // 작업 중에 보관·삭제된 스레드는 그 이벤트 때 건너뛰었으므로 지금 정리한다
       if (!runDeferredDelete(thread.id) && thread.archived) void cleanup({ kind: "archived", thread });
     });
@@ -231,6 +240,24 @@ async function runJob(thread: ThreadChannel, prompt: string, tag?: string, manua
   await reviewLoop(thread);
 }
 
+// 실행 하나의 기록을 시작한다. 대기열에서 기다린 시각은 그 스레드에서 처음 시작하는 실행에만 붙인다
+function startRun(thread: ThreadChannel, kind: RunKind): string {
+  const at = queuedAt.get(thread.id);
+  queuedAt.delete(thread.id);
+  return jobLog.start({ threadId: thread.id, threadName: thread.name, kind, queuedAt: at });
+}
+
+// Claude 실행 결과를 끝 줄 값으로. resume한 세션은 결과에 id가 없을 수 있어 이전 값을 받는다
+function endFromResult(result: RunResult, workspace: Workspace, sessionId?: string): RunEnd {
+  return {
+    outcome: result.outcome,
+    workspace,
+    sessionId: result.sessionId ?? sessionId,
+    sdkSubtype: result.sdkSubtype,
+    costUsd: result.costUsd,
+  };
+}
+
 // 작업 한 번: 작업 공간 준비 → Claude 실행 → 세션 저장 → 결과 회신. changed는 worktree에 커밋 안 된 변경이 있는지
 async function workOnce(
   thread: ThreadChannel,
@@ -238,46 +265,59 @@ async function workOnce(
   tag?: string,
   inLoop = false,
 ): Promise<{ ok: boolean; changed: boolean }> {
-  let state: ThreadState | undefined = sessions.get(thread.id);
-
-  if (!state) {
-    await thread.send(tag ? `📁 \`${tag}\` worktree 준비 중…` : "📁 작업 폴더 준비 중…");
-    state = { workspace: await prepareWorkspace(tag) };
-    sessions.set(thread.id, state);
-  }
-
-  // 작업 공간을 준비하는 동안 들어온 !stop
-  if (await stopIfRequested(thread, "🛑 작업을 시작하기 전에 멈췄어요.")) return { ok: false, changed: false };
-
-  const { workspace } = state;
-  const before = await listOutputs(workspace);
-  const abort = new AbortController();
-  running.set(thread.id, abort);
-
-  const from = state.pendingFrom ?? "review";
-  const fullPrompt = state.pendingReview ? withReview(prompt, state.pendingReview, from) : prompt;
-  // 루프에서는 매 바퀴 리뷰를 넘기므로 안내를 생략한다
-  if (state.pendingReview && !inLoop) await thread.send(`📎 직전 \`!${from}\` 결과를 함께 전달했어요.`);
-
+  const runId = startRun(thread, "work");
+  // 아래에서 결과를 정하지 못하고 빠져나가면(예외) 이 값으로 끝 줄을 쓴다
+  let fallback: RunEnd = { outcome: "exception" };
   try {
-    const result = await runClaude({ prompt: fullPrompt, workspace, resume: state.sessionId, thread, abort });
-    // 중단·실패하면 리뷰 결과를 남겨 다음 요청에 다시 붙인다
-    const pendingReview = result.ok ? undefined : state.pendingReview;
-    const pendingFrom = result.ok ? undefined : state.pendingFrom;
-    sessions.set(thread.id, { ...state, sessionId: result.sessionId ?? state.sessionId, pendingReview, pendingFrom });
+    let state: ThreadState | undefined = sessions.get(thread.id);
 
-    await sendText(thread, result.text);
-
-    const after = await listOutputs(workspace);
-    await sendFiles(thread, after.filter((f) => !before.includes(f)));
-
-    const stat = await diffStat(workspace);
-    if (stat && workspace.kind === "worktree") {
-      await thread.send(`변경된 파일 (브랜치 \`${workspace.branch}\`)\n\`\`\`\n${stat.slice(0, 1500)}\n\`\`\``);
+    if (!state) {
+      await thread.send(tag ? `📁 \`${tag}\` worktree 준비 중…` : "📁 작업 폴더 준비 중…");
+      fallback = { outcome: "prep_failed" };
+      state = { workspace: await prepareWorkspace(tag) };
+      sessions.set(thread.id, state);
     }
-    return { ok: result.ok, changed: !!stat };
+    fallback = { outcome: "exception", workspace: state.workspace, sessionId: state.sessionId };
+
+    // 작업 공간을 준비하는 동안 들어온 !stop
+    if (await stopIfRequested(thread, "🛑 작업을 시작하기 전에 멈췄어요.")) {
+      jobLog.end(runId, { ...fallback, outcome: "cancelled" });
+      return { ok: false, changed: false };
+    }
+
+    const { workspace } = state;
+    const before = await listOutputs(workspace);
+    const abort = new AbortController();
+    running.set(thread.id, abort);
+
+    const from = state.pendingFrom ?? "review";
+    const fullPrompt = state.pendingReview ? withReview(prompt, state.pendingReview, from) : prompt;
+    // 루프에서는 매 바퀴 리뷰를 넘기므로 안내를 생략한다
+    if (state.pendingReview && !inLoop) await thread.send(`📎 직전 \`!${from}\` 결과를 함께 전달했어요.`);
+
+    try {
+      const result = await runClaude({ prompt: fullPrompt, workspace, resume: state.sessionId, thread, abort });
+      jobLog.end(runId, endFromResult(result, workspace, state.sessionId));
+      // 중단·실패하면 리뷰 결과를 남겨 다음 요청에 다시 붙인다
+      const pendingReview = result.ok ? undefined : state.pendingReview;
+      const pendingFrom = result.ok ? undefined : state.pendingFrom;
+      sessions.set(thread.id, { ...state, sessionId: result.sessionId ?? state.sessionId, pendingReview, pendingFrom });
+
+      await sendText(thread, result.text);
+
+      const after = await listOutputs(workspace);
+      await sendFiles(thread, after.filter((f) => !before.includes(f)));
+
+      const stat = await diffStat(workspace);
+      if (stat && workspace.kind === "worktree") {
+        await thread.send(`변경된 파일 (브랜치 \`${workspace.branch}\`)\n\`\`\`\n${stat.slice(0, 1500)}\n\`\`\``);
+      }
+      return { ok: result.ok, changed: !!stat };
+    } finally {
+      running.delete(thread.id);
+    }
   } finally {
-    running.delete(thread.id);
+    jobLog.end(runId, fallback);
   }
 }
 
@@ -313,7 +353,11 @@ async function reviewOnce(
     return { skipped: prev ? "no-change" : "no-diff" };
   }
   if (prev) await thread.send("🔁 직전 리뷰 이후 바뀐 부분만 재리뷰해요.");
-  if (await stopIfRequested(thread, "🛑 리뷰를 시작하기 전에 멈췄어요.")) return;
+  const runId = startRun(thread, "review");
+  if (await stopIfRequested(thread, "🛑 리뷰를 시작하기 전에 멈췄어요.")) {
+    jobLog.end(runId, { outcome: "cancelled", workspace: ws });
+    return;
+  }
 
   const abort = new AbortController();
   running.set(thread.id, abort);
@@ -327,6 +371,7 @@ async function reviewOnce(
       hint: REVIEW_HINT,
       outputSchema: REVIEW_SCHEMA,
     });
+    jobLog.end(runId, endFromResult(result, ws));
     if (!result.ok) {
       await sendText(thread, result.text);
       return;
@@ -342,6 +387,7 @@ async function reviewOnce(
     return { verdict };
   } finally {
     running.delete(thread.id);
+    jobLog.end(runId, { outcome: "exception", workspace: ws });
   }
 }
 
@@ -355,7 +401,7 @@ async function reviewLoop(thread: ThreadChannel) {
   const maxRounds = Number.isInteger(n) && n! >= 1 ? n! : 3;
 
   for (let round = 1; ; round++) {
-    if (await loopStopped(thread)) return;
+    if (await loopStoppedBefore(thread, "review")) return;
     const r = await reviewOnce(thread, false);
     if (!r) return loopFailed(thread);
     if ("skipped" in r) {
@@ -367,7 +413,7 @@ async function reviewLoop(thread: ThreadChannel) {
     const decision = decideRound(verdict, round, maxRounds);
     if (decision !== "fix") return finishLoop(thread, { kind: decision, rounds: round, verdict });
 
-    if (await loopStopped(thread)) return;
+    if (await loopStoppedBefore(thread, "work")) return;
     await thread.send(`🔁 ${round}/${maxRounds}바퀴: HIGH ${verdict.high} · MEDIUM ${verdict.medium} → 수정 중`);
     const before = await snapshotTree(ws.cwd);
     const w = await workOnce(thread, LOOP_FIX_PROMPT, undefined, true);
@@ -378,6 +424,13 @@ async function reviewLoop(thread: ThreadChannel) {
 }
 
 const loopStopped = (thread: ThreadChannel) => stopIfRequested(thread, "🛑 자동 리뷰 루프를 멈췄어요.");
+
+// 루프 단계 사이에 들어온 !stop·삭제는 시작하지 못한 다음 단계의 실행으로 기록한다
+async function loopStoppedBefore(thread: ThreadChannel, next: RunKind): Promise<boolean> {
+  if (!(await loopStopped(thread))) return false;
+  jobLog.end(startRun(thread, next), { outcome: "cancelled", workspace: sessions.get(thread.id)?.workspace });
+  return true;
+}
 
 // 단계가 실패로 끝난 경우. !stop·삭제로 중단됐으면 멈춤 안내, 그 밖의 실패(타임아웃·결과 해석 실패 등)면 PR로는 이어갈 수 있게 버튼을 남긴다
 async function loopFailed(thread: ThreadChannel) {
@@ -441,7 +494,11 @@ async function runE2E(thread: ThreadChannel, focus?: string) {
 
   if (originBusy(e2e.url)) await thread.send("⏸️ 같은 포트의 E2E가 끝나길 기다려요.");
   await withOriginLock(e2e.url, async () => {
-    if (await stopIfRequested(thread, "🛑 E2E를 시작하기 전에 멈췄어요.")) return;
+    const runId = startRun(thread, "e2e");
+    if (await stopIfRequested(thread, "🛑 E2E를 시작하기 전에 멈췄어요.")) {
+      jobLog.end(runId, { outcome: "cancelled", workspace: ws });
+      return;
+    }
     const abort = new AbortController();
     running.set(thread.id, abort);
     try {
@@ -457,7 +514,12 @@ async function runE2E(thread: ThreadChannel, focus?: string) {
         if (!(err instanceof DevServerError)) throw err;
         await reportServerError(thread, err, e2e.url);
       });
-      if (!server) return;
+      if (!server) {
+        // 서버를 띄우는 중의 !stop·삭제도 여기로 온다
+        const outcome = abort.signal.aborted ? outcomeFromAbort(abort.signal.reason) : "prep_failed";
+        jobLog.end(runId, { outcome, workspace: ws });
+        return;
+      }
 
       let tmp: string | undefined;
       try {
@@ -466,7 +528,10 @@ async function runE2E(thread: ThreadChannel, focus?: string) {
         const diff = await git(ws.cwd, "diff", "--merge-base", ws.base, ...SKIP_LOCKFILES);
         const untracked = await git(ws.cwd, "ls-files", "--others", "--exclude-standard");
         // 서버가 뜬 뒤 diff를 모으는 사이에 들어온 !stop
-        if (await stopIfRequested(thread, "🛑 E2E를 멈췄어요.")) return;
+        if (await stopIfRequested(thread, "🛑 E2E를 멈췄어요.")) {
+          jobLog.end(runId, { outcome: "cancelled", workspace: ws });
+          return;
+        }
         const result = await runClaude({
           prompt: buildE2EPrompt({ url: e2e.url, stat, diff, untracked, focus, serverLog: server.logTail() }),
           workspace: ws,
@@ -479,6 +544,7 @@ async function runE2E(thread: ThreadChannel, focus?: string) {
           hint: E2E_HINT,
           outputSchema: E2E_SCHEMA,
         });
+        jobLog.end(runId, endFromResult(result, ws));
         if (!result.ok) {
           await sendText(thread, result.text);
           return;
@@ -512,6 +578,7 @@ async function runE2E(thread: ThreadChannel, focus?: string) {
       }
     } finally {
       running.delete(thread.id);
+      jobLog.end(runId, { outcome: "exception", workspace: ws });
     }
   });
 }
@@ -553,7 +620,7 @@ async function onThreadDelete(d: GatewayThreadDeleteDispatchData) {
   };
 
   // 결과를 보낼 스레드가 없으므로 실행 중인 작업은 멈추고, 끝난 쪽에서 정리한다
-  running.get(d.id)?.abort();
+  running.get(d.id)?.abort("thread_deleted");
   if (inFlight.has(d.id)) {
     deletedWhileBusy.set(d.id, target);
     stopRequested.add(d.id);
@@ -597,11 +664,14 @@ client.once(Events.ClientReady, (c) => {
 
 for (const sig of ["SIGINT", "SIGTERM"] as const) {
   process.on(sig, () => {
-    for (const ctrl of running.values()) ctrl.abort();
+    // 아래 process.exit와 경쟁하지 않도록, 실행 중인 기록은 abort 전에 동기로 끝맺는다
+    jobLog.endAllRunning("shutdown");
+    for (const ctrl of running.values()) ctrl.abort("shutdown");
     stopAll()
       .catch(console.error)
       .finally(() => client.destroy().finally(() => process.exit(0)));
   });
 }
 
+jobLog.boot();
 client.login(config.token);
