@@ -2,10 +2,19 @@ import { query, type McpServerConfig } from "@anthropic-ai/claude-agent-sdk";
 import type { ThreadChannel } from "discord.js";
 import { config } from "./config.js";
 import { makeCanUseTool } from "./permissions.js";
+import { outcomeFromAbort, outcomeFromResult, type Outcome } from "./jobs.js";
 import { fromResultMessage } from "./result.js";
 import type { Workspace } from "./workspace.js";
 
-export type RunResult = { ok: boolean; text: string; sessionId?: string; costUsd?: number; structured?: unknown };
+export type RunResult = {
+  ok: boolean;
+  text: string;
+  sessionId?: string;
+  costUsd?: number;
+  structured?: unknown;
+  outcome: Outcome; // 실행 기록(jobs.jsonl)에 남길 결과
+  sdkSubtype: string | null;
+};
 
 const JOB_HINT =
   "You are running as a Discord-driven agent. Save any files you produce under ./outputs/ so they can be attached to the reply. Reply in Korean.";
@@ -24,10 +33,11 @@ export async function runClaude(opts: {
   cwd?: string; // 있으면 작업 공간 대신 이 폴더에서 세션을 연다 (E2E는 빈 임시 디렉터리). 세션은 cwd별로 저장되므로 resume과 함께 쓰지 않는다
   mcpServers?: Record<string, McpServerConfig>; // tools를 지정하면 이 서버만 붙는다 (strictMcpConfig)
   disallowedTools?: string[];
+  onSession?: (sessionId: string) => void; // 세션 id를 알게 되는 즉시 알린다 (실행 기록이 중간에 끊겨도 남도록)
 }): Promise<RunResult> {
   const { prompt, workspace, resume, thread, abort, tools } = opts;
   const status = await thread.send("⏳ 작업 시작");
-  const timer = setTimeout(() => abort.abort(), config.jobTimeoutMs);
+  const timer = setTimeout(() => abort.abort("timeout"), config.jobTimeoutMs);
 
   let lastEdit = 0;
   const updateStatus = (line: string) => {
@@ -36,7 +46,7 @@ export async function runClaude(opts: {
     status.edit(`⏳ ${line}`).catch(() => {});
   };
 
-  const result: RunResult = { ok: false, text: "" };
+  const result: RunResult = { ok: false, text: "", outcome: "exception", sdkSubtype: null };
 
   try {
     const q = query({
@@ -66,6 +76,7 @@ export async function runClaude(opts: {
     for await (const m of q) {
       if (m.type === "system" && m.subtype === "init") {
         result.sessionId = m.session_id;
+        opts.onSession?.(m.session_id);
       } else if (m.type === "assistant") {
         for (const block of m.message.content) {
           if (block.type === "tool_use") updateStatus(`${block.name} 사용 중`);
@@ -73,12 +84,13 @@ export async function runClaude(opts: {
       } else if (m.type === "result") {
         result.sessionId = m.session_id;
         result.costUsd = m.total_cost_usd;
-        Object.assign(result, fromResultMessage(m));
+        Object.assign(result, fromResultMessage(m), outcomeFromResult(m));
       }
     }
   } catch (err) {
     // 결과 메시지를 받은 뒤에도 프로세스 종료 오류로 예외가 날 수 있으므로 실패로 확정한다
     result.ok = false;
+    result.outcome = abort.signal.aborted ? outcomeFromAbort(abort.signal.reason) : "exception";
     result.text = abort.signal.aborted
       ? "작업이 중단되었습니다 (타임아웃 또는 !stop)"
       : `오류: ${(err as Error).message}`;

@@ -3,6 +3,8 @@ import { query } from "@anthropic-ai/claude-agent-sdk";
 import type { ThreadChannel } from "discord.js";
 import { config } from "./config.js";
 import { commitAll, commitCount, createDraftPr, ghToken, git, hasUncommitted, pushBranch } from "./git.js";
+import { jobLog } from "./jobLog.js";
+import { outcomeFromAbort, outcomeFromResult, type RunEnd } from "./jobs.js";
 import { askApproval } from "./permissions.js";
 import { sessions, type ThreadState } from "./sessions.js";
 import { removeWorktree, type Workspace } from "./workspace.js";
@@ -33,14 +35,19 @@ function pendingRange(ws: Worktree, state: ThreadState): string {
 // 분기하므로 원래 세션에는 이 요청이 남지 않는다.
 // 커밋 메시지는 이번에 커밋할 변경(staged)만, PR 설명은 base 대비 브랜치 전체를 기준으로 쓴다.
 // base는 다른 스레드의 fetch로 앞서갈 수 있으므로 merge-base와 비교한다.
-async function describeChanges(ws: Worktree, sessionId: string | undefined): Promise<Description> {
-  const staged = (await git(ws.cwd, "diff", "--cached")).slice(0, DIFF_LIMIT / 2);
-  const stat = await git(ws.cwd, "diff", "--cached", "--merge-base", "--stat", ws.base);
-  const whole = (await git(ws.cwd, "diff", "--cached", "--merge-base", ws.base)).slice(0, DIFF_LIMIT);
-
+async function describeChanges(ws: Worktree, sessionId: string | undefined, thread: ThreadChannel): Promise<Description> {
+  const runId = jobLog.start({ threadId: thread.id, threadName: thread.name, kind: "pr" });
+  jobLog.note(runId, { workspace: ws, sessionId });
+  // 세션 id는 넣지 않는다. 분기한 세션 id를 note로 받으므로, 여기 값이 그것을 덮으면 안 된다
+  let end: RunEnd = { outcome: "exception" };
   const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), config.jobTimeoutMs);
+  let timer: NodeJS.Timeout | undefined;
   try {
+    const staged = (await git(ws.cwd, "diff", "--cached")).slice(0, DIFF_LIMIT / 2);
+    const stat = await git(ws.cwd, "diff", "--cached", "--merge-base", "--stat", ws.base);
+    const whole = (await git(ws.cwd, "diff", "--cached", "--merge-base", ws.base)).slice(0, DIFF_LIMIT);
+
+    timer = setTimeout(() => abort.abort("timeout"), config.jobTimeoutMs);
     const q = query({
       prompt: [
         "이 브랜치의 작업을 커밋하고 draft PR을 만들려고 한다.",
@@ -63,7 +70,10 @@ async function describeChanges(ws: Worktree, sessionId: string | undefined): Pro
     });
 
     for await (const m of q) {
+      if (m.type === "system" && m.subtype === "init") jobLog.note(runId, { sessionId: m.session_id });
       if (m.type === "result") {
+        // 분기한 세션이라 원래 세션과 다른 id가 온다
+        end = { ...end, ...outcomeFromResult(m), sessionId: m.session_id, costUsd: m.total_cost_usd };
         if (m.subtype === "success" && !m.is_error && m.structured_output) return m.structured_output as Description;
         // API 오류로 끝난 턴(is_error)은 subtype이 success라 원인을 result 텍스트로 보여준다
         throw new Error(`커밋 메시지 작성 실패 (${m.subtype === "success" && m.is_error ? m.result : m.subtype})`);
@@ -71,10 +81,14 @@ async function describeChanges(ws: Worktree, sessionId: string | undefined): Pro
     }
     throw new Error("커밋 메시지 작성 실패 (결과 없음)");
   } catch (err) {
-    if (abort.signal.aborted) throw new Error("커밋 메시지 작성 시간이 초과됐어요");
+    if (abort.signal.aborted) {
+      end = { ...end, outcome: outcomeFromAbort(abort.signal.reason) };
+      throw new Error("커밋 메시지 작성 시간이 초과됐어요");
+    }
     throw err;
   } finally {
     clearTimeout(timer);
+    jobLog.end(runId, end);
   }
 }
 
@@ -91,7 +105,7 @@ export async function openPullRequest(thread: ThreadChannel, state: ThreadState)
   if (await hasUncommitted(ws.cwd)) {
     await thread.send("📝 커밋 메시지 작성 중…");
     await git(ws.cwd, "add", "-A");
-    description = await describeChanges(ws, state.sessionId);
+    description = await describeChanges(ws, state.sessionId, thread);
     await commitAll(ws.cwd, description.commitMessage);
   }
 
@@ -134,7 +148,7 @@ export async function openPullRequest(thread: ThreadChannel, state: ThreadState)
   }
 
   // 커밋 없이 PR만 만드는 경우(push 거부 후 재시도, PR 생성 실패 후 재시도)에는 쓸 설명이 없으므로 새로 만든다
-  description ??= await describeChanges(ws, state.sessionId);
+  description ??= await describeChanges(ws, state.sessionId, thread);
   const url = await createDraftPr(
     ws.cwd,
     { base: ws.base.replace(/^origin\//, ""), head: ws.branch, title: description.prTitle, body: description.prBody },
