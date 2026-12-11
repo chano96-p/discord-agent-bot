@@ -111,7 +111,7 @@ test("note: 실행 중에 알게 된 작업 공간·세션을 shutdown 끝 줄�
   log.note(runId, { workspace: worktree });
   log.note(runId, { sessionId: "s1" });
   log.endAllRunning("shutdown");
-  const end = read()[1];
+  const end = read().find((l) => l.event === "end");
   assert.equal(end.outcome, "shutdown");
   assert.equal(end.workspace, "worktree");
   assert.equal(end.sessionId, "s1");
@@ -122,7 +122,7 @@ test("end: 넘긴 값이 note보다 우선하고, 넘기지 않은 값은 note �
   const runId = log.start({ threadId: "t1", kind: "work" });
   log.note(runId, { workspace: worktree, sessionId: "old" });
   log.end(runId, { outcome: "ok", sessionId: "new", costUsd: 0.1 });
-  const end = read()[1];
+  const end = read().find((l) => l.event === "end");
   assert.equal(end.sessionId, "new");
   assert.equal(end.cwd, worktree.cwd);
   assert.equal(end.costUsd, 0.1);
@@ -138,6 +138,30 @@ test("endAllRunning 이후에 시작한 실행은 바로 shutdown으로 끝낸�
     lines.map((l) => [l.event, l.outcome]),
     [["start", undefined], ["end", "shutdown"]],
   );
+});
+
+test("note: 세션 id를 처음 알게 되거나 바뀌면 session 줄을 바로 쓴다 (끝 줄 없이 죽어도 남도록)", () => {
+  const { log, read } = newLog();
+  const runId = log.start({ threadId: "t1", kind: "pr" });
+  log.note(runId, { workspace: worktree });
+  log.note(runId, { sessionId: "s1" });
+  log.note(runId, { sessionId: "s1" });
+  log.note(runId, { sessionId: "s2" });
+  assert.deepEqual(
+    read().slice(1),
+    [
+      { v: 1, event: "session", runId, sessionId: "s1", at: AT.toISOString() },
+      { v: 1, event: "session", runId, sessionId: "s2", at: AT.toISOString() },
+    ],
+  );
+});
+
+test("note: 끝난 실행에는 session 줄을 쓰지 않는다", () => {
+  const { log, read } = newLog();
+  const runId = log.start({ threadId: "t1", kind: "work" });
+  log.end(runId, { outcome: "ok" });
+  log.note(runId, { sessionId: "s1" });
+  assert.deepEqual(read().map((l) => l.event), ["start", "end"]);
 });
 
 test("모르는 runId에 note·end를 해도 아무 줄도 쓰지 않는다", () => {

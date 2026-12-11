@@ -135,16 +135,18 @@ pnpm dev
 
 봇은 Claude를 실행할 때마다 결과를 `AGENT_ROOT/jobs.jsonl`(기본 `~/.agent/jobs.jsonl`)에 남깁니다. [tokentrail](https://github.com/chano96-p/tokentrail)이 이 파일을 읽어 "job이 왜 멈췄나"를 보여 주며, **이 절이 형식의 기준**입니다. 형식을 바꾸면 `v`를 올리고 tokentrail 파서도 함께 고칩니다.
 
-한 줄이 JSON 객체 하나이고, 줄은 세 종류입니다.
+한 줄이 JSON 객체 하나이고, 줄은 네 종류입니다.
 
 | `event` | 쓰는 때 | 필드 |
 |---|---|---|
 | `boot` | 봇 프로세스가 뜰 때 | `v`, `at` |
 | `start` | 실행이 대기열에서 나와 시작될 때 | `v`, `runId`, `threadId`, `threadName`, `kind`, `queuedAt`(대기열에 들어간 시각. 요청 하나에서 처음 시작하는 실행에만 있음. `pr`은 대기 중 취소된 경우에만 있음), `at` |
+| `session` | 실행 중 세션 id를 처음 알게 되거나 바뀔 때(resume이면 시작 직후, 새 세션이면 SDK init, `pr`은 분기한 세션 id로 한 번 더) | `v`, `runId`, `sessionId`, `at` |
 | `end` | 결과가 정해질 때 | `v`, `runId`, `at`, `outcome`, `jobId`, `workspace`(`job`·`worktree`), `tag`(worktree만), `cwd`, `sessionId`, `sdkSubtype`, `costUsd` |
 
 - `v`는 형식 버전(지금 1), 시각은 ISO 8601(UTC)입니다.
-- **필수 필드:** 모든 줄의 `v`·`event`·`at`, `start` 줄의 `runId`·`threadId`·`kind`, `end` 줄의 `runId`·`outcome`. 그 밖의 값은 모르면 키 자체가 없습니다. 예외로 `sdkSubtype`·`costUsd`는 키가 항상 있고, 값이 없으면 `null`입니다.
+- **필수 필드:** 모든 줄의 `v`·`event`·`at`, `start` 줄의 `runId`·`threadId`·`kind`, `session` 줄의 `runId`·`sessionId`, `end` 줄의 `runId`·`outcome`.
+- `session` 줄은 봇이 끝 줄을 남기지 못하고 죽어도(`kill -9` 등) 그 실행의 세션을 찾을 수 있게 하려고 씁니다. 같은 실행에 여러 번 올 수 있고 마지막 값이 맞습니다. `end`에도 같은 값이 다시 들어갑니다. 그 밖의 값은 모르면 키 자체가 없습니다. 예외로 `sdkSubtype`·`costUsd`는 키가 항상 있고, 값이 없으면 `null`입니다.
 - `threadName`은 스레드 이름이고, 봇이 만든 스레드는 첫 요청 프롬프트의 앞 80자입니다. 외부에 보일 화면에서는 가려야 할 수 있습니다.
 - `end`의 작업 공간·세션 값은 실행 도중 알게 된 것까지 채웁니다(`shutdown` 끝 줄 포함).
 - 결과 형식(JSON 스키마)을 읽지 못한 실행도 SDK result가 성공이면 `ok`입니다. `outcome`은 SDK 결과 기준입니다.
