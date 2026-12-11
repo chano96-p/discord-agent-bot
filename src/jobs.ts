@@ -70,7 +70,12 @@ export class JobLog {
 
   note(runId: string, info: RunNote): void {
     const prev = this.open.get(runId);
-    if (prev) this.open.set(runId, { ...prev, ...defined(info) });
+    if (!prev) return;
+    this.open.set(runId, { ...prev, ...defined(info) });
+    // 프로세스가 죽으면(kill -9 등) 끝 줄이 남지 않는다. 그래도 멈추기 전 마지막 동작을 찾을 수 있게 세션 id는 바로 쓴다
+    if (info.sessionId && info.sessionId !== prev.sessionId) {
+      this.write({ event: "session", runId, sessionId: info.sessionId });
+    }
   }
 
   // 종료 핸들러가 먼저 shutdown을 쓴 뒤 늦게 도착한 end, finally의 대비용 end가 겹치므로 처음 한 번만 쓴다
