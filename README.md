@@ -133,7 +133,7 @@ pnpm dev
 
 ## 실행 기록 (`jobs.jsonl`)
 
-봇은 Claude를 실행할 때마다 결과를 `AGENT_ROOT/jobs.jsonl`(기본 `~/.agent/jobs.jsonl`)에 남깁니다. [tokentrail](https://github.com/chano96-p/tokentrail)이 이 파일을 읽어 "job이 왜 멈췄나"를 보여 주며, **이 절이 형식의 기준**입니다. 형식을 바꾸면 `v`를 올리고 tokentrail 파서도 함께 고칩니다.
+봇은 Claude를 실행할 때마다 결과를 `AGENT_ROOT/jobs.jsonl`(기본 `~/.agent/jobs.jsonl`)에 남깁니다. [tokentrail](https://github.com/chano96-p/tokentrail)이 이 파일을 읽어 "job이 왜 멈췄나"를 보여 주며, **이 절이 형식의 기준**입니다. 형식을 바꾸면 tokentrail 파서도 함께 고칩니다. 기존 줄의 필드 의미가 바뀌거나 필수 필드가 늘면 `v`를 올립니다. 새 `event` 종류를 더하는 것은 `v`를 올리지 않습니다(이전 tokentrail은 모르는 `event` 줄을 건너뛴 줄로 세고 나머지를 계속 읽습니다. `v`를 올리면 모든 줄을 버립니다).
 
 한 줄이 JSON 객체 하나이고, 줄은 네 종류입니다.
 
