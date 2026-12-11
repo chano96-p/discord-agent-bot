@@ -145,8 +145,8 @@ pnpm dev
 | `end` | 결과가 정해질 때 | `v`, `runId`, `at`, `outcome`, `jobId`, `workspace`(`job`·`worktree`), `tag`(worktree만), `cwd`, `sessionId`, `sdkSubtype`, `costUsd` |
 
 - `v`는 형식 버전(지금 1), 시각은 ISO 8601(UTC)입니다.
-- **필수 필드:** 모든 줄의 `v`·`event`·`at`, `start` 줄의 `runId`·`threadId`·`kind`, `session` 줄의 `runId`·`sessionId`, `end` 줄의 `runId`·`outcome`.
-- `session` 줄은 봇이 끝 줄을 남기지 못하고 죽어도(`kill -9` 등) 그 실행의 세션을 찾을 수 있게 하려고 씁니다. 같은 실행에 여러 번 올 수 있고 마지막 값이 맞습니다. `end`에도 같은 값이 다시 들어갑니다. 그 밖의 값은 모르면 키 자체가 없습니다. 예외로 `sdkSubtype`·`costUsd`는 키가 항상 있고, 값이 없으면 `null`입니다.
+- **필수 필드:** 모든 줄의 `v`·`event`·`at`, `start` 줄의 `runId`·`threadId`·`kind`, `session` 줄의 `runId`·`sessionId`, `end` 줄의 `runId`·`outcome`. 그 밖의 값은 모르면 키 자체가 없습니다. 예외로 `sdkSubtype`·`costUsd`는 키가 항상 있고, 값이 없으면 `null`입니다.
+- `session` 줄은 봇이 끝 줄을 남기지 못하고 죽어도(`kill -9` 등) 그 실행의 세션을 찾을 수 있게 하려고 씁니다. 같은 실행에 여러 번 올 수 있고 마지막 값이 맞습니다. `end`에도 같은 값이 다시 들어갑니다.
 - `threadName`은 스레드 이름이고, 봇이 만든 스레드는 첫 요청 프롬프트의 앞 80자입니다. 외부에 보일 화면에서는 가려야 할 수 있습니다.
 - `end`의 작업 공간·세션 값은 실행 도중 알게 된 것까지 채웁니다(`shutdown` 끝 줄 포함).
 - 결과 형식(JSON 스키마)을 읽지 못한 실행도 SDK result가 성공이면 `ok`입니다. `outcome`은 SDK 결과 기준입니다.
